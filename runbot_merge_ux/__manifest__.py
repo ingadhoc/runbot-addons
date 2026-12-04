@@ -29,6 +29,7 @@
         "runbot_merge",
     ],
     "data": [
+        "security/ir.model.access.csv",
         "data/runbot_merge.pull_requests.feedback.template.csv",
         "views/runbot_merge_project_views.xml",
         "views/runbot_merge_pull_requests_views.xml",
