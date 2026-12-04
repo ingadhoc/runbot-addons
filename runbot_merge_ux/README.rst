@@ -84,6 +84,15 @@ branch is created with those commits as they are. It cannot be merged that way:
 the staging tries the same squash and fails. Squash them by hand on the branch
 of the forward-port with ``git rebase -i --autosquash``, push and approve it.
 
+Outstanding forward-ports for internal users
+--------------------------------------------
+
+The ``/forwardport/outstanding`` page reads the batches of the pull requests
+(``runbot_merge.batch``), and only *Mergebot Administrator* can read them in
+``runbot_merge``. The module gives internal users read-only access to batches,
+so they can open the page without that group. Writing, creating and deleting
+batches stays with the administrator.
+
 Version Format
 --------------
 
