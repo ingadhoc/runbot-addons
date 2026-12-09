@@ -26,6 +26,11 @@ Características
   (``/runbot/trusted_ip``), en el menú de usuario; un cron las borra cada día.
 - **Sin acción de inicio**: los usuarios nuevos no tienen acción de inicio, así
   que *Backend* abre el menú de apps y no la lista de *Warnings*.
+- **Dependencias que no existen en una versión**: un trigger con *Build without
+  missing dependencies* arma el build sin la dependencia que no tiene commit en
+  la versión del bundle, en vez de saltearse. Sirve para un trigger que comparten
+  varias versiones, con un repo que existe desde una de ellas (un repo de OCA
+  nuevo en la 20). Si lo que falta es un repo propio del trigger, se saltea igual.
 - **Triggers nightly y weekly**: un cron diario y uno semanal crean un batch de
   esa categoría en cada bundle base que tenga un trigger de la categoría para
   su versión.
@@ -71,6 +76,8 @@ Uso
   ``adhoc.module.module`` (provider); el cron diario trae las listas y cada build
   las aplica automáticamente. Las listas sincronizadas se ven en la lista de
   *Versions* (columnas opcionales).
+- **Dependencias que no existen en una versión**: marcar *Build without missing
+  dependencies* en el trigger. El batch deja un log con lo que quedó afuera.
 - **Chequeo de licencias**: sumar el step ``license-check`` a la config del
   build, y marcar *Private* en el formulario de cada repo privado. Se marca a
   mano: si un repo cambia de visibilidad en GitHub, hay que cambiarlo ahí.

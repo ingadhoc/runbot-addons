@@ -9,6 +9,13 @@ class RunbotTrigger(models.Model):
     repo_ids = fields.Many2many(tracking=True)
     dependency_ids = fields.Many2many(tracking=True)
     version_domain = fields.Char(tracking=True)
+    skip_missing_dependencies = fields.Boolean(
+        "Build without missing dependencies",
+        tracking=True,
+        help="A dependency with no commit for the bundle version is left out of the build, instead of "
+        "skipping the trigger. For a trigger shared by several versions, with a dependency that only "
+        "exists from one of them on.",
+    )
 
     def _cron_start_category(self, category_xmlid):
         """Start a batch of the category on every base bundle that has a trigger for it."""

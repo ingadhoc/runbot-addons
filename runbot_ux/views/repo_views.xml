@@ -14,4 +14,15 @@
             </field>
         </field>
     </record>
+
+    <record id="repo_trigger_form_inherit" model="ir.ui.view">
+        <field name="name">runbot.trigger.form.inherit</field>
+        <field name="model">runbot.trigger</field>
+        <field name="inherit_id" ref="runbot.repo_trigger_form"/>
+        <field name="arch" type="xml">
+            <field name="dependency_ids" position="after">
+                <field name="skip_missing_dependencies"/>
+            </field>
+        </field>
+    </record>
 </odoo>

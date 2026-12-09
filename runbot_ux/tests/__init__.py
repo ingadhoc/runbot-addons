@@ -8,3 +8,4 @@ from . import test_start_category
 from . import test_nginx_config
 from . import test_user_home_action
 from . import test_build_api
+from . import test_missing_dependencies
