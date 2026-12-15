@@ -15,12 +15,11 @@ API = "https://api.example.com/repos/base/odoo"
 UPLOAD = "https://uploads.example.com/repos/base/odoo/releases/7/assets"
 
 
-def _response(status, payload=None, headers=None):
+def _response(status, payload=None):
     response = requests.Response()
     response.status_code = status
     response.reason = f"GitHub says {status}"
     response._content = json.dumps(payload or {}).encode()
-    response.headers.update(headers or {})
     return response
 
 
@@ -99,15 +98,15 @@ class TestUploadDumpToRelease(RunbotCase):
     def test_rejected_upload_keeps_the_build_green_and_the_previous_dump(self):
         calls = self._upload(
             _response(200, _release([{"id": 70, "name": "base-20.0-1.zip"}])),
-            # A body that echoes the token, so the log must hide it.
-            _response(403, {"message": f"Resource not accessible by {TOKEN}"}),
+            # A body that echoes the token across the 300-character cut, so the log must hide all of it.
+            _response(403, {"message": f"{'x' * 250} Resource not accessible by {TOKEN}"}),
         )
         self.assertFalse(self.result)
         self.assertNotIn("DELETE", [method for method, _url, _kwargs in calls])
         self.assertEqual(self.build.local_result, "ok")
         self.assertEqual(set(self.build.log_ids.mapped("level")), {"INFO"})
         self.assertTrue(any("Contents: write" in m and "***" in m for m in self.messages), self.messages)
-        self.assertFalse([m for m in self.messages if TOKEN in m])
+        self.assertFalse([m for m in self.messages if TOKEN[:5] in m], self.messages)
 
     def test_failed_cleanup_reports_how_many_dumps_are_left(self):
         calls = self._upload(

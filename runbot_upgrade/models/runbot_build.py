@@ -34,23 +34,22 @@ class RunbotBuild(models.Model):
         except ValueError:
             self._log(func, f"Nothing uploaded: version {version} has no next version")
             return False
-        repo = DUMP_RELEASE_REPO
         zip_path = self._path("logs", f"{self.dest}-upgraded.zip")
-        owner, _sep, repo_name = repo.partition("/")
+        if not os.path.isfile(zip_path):
+            self._log(func, f"Nothing uploaded: {os.path.basename(zip_path)} does not exist")
+            return False
+        owner, _sep, repo_name = DUMP_RELEASE_REPO.partition("/")
         remote = (
             self.env["runbot.remote"]
             .sudo()
             .search([("owner", "=", owner), ("repo_name", "=", repo_name), ("token", "!=", False)], limit=1)
         )
-        if not os.path.isfile(zip_path):
-            self._log(func, f"Nothing uploaded: {os.path.basename(zip_path)} does not exist")
-            return False
         if not remote:
-            self._log(func, f"Nothing uploaded: no remote of {repo} has a token")
+            self._log(func, f"Nothing uploaded: no remote of {DUMP_RELEASE_REPO} has a token")
             return False
 
         session = make_github_session(remote.token)
-        api_url = f"https://api.{remote.repo_domain}/repos/{repo}"
+        api_url = f"https://api.{remote.repo_domain}/repos/{DUMP_RELEASE_REPO}"
         asset_name = f"{tag}-{self.id}.zip"
         try:
             response = session.get(f"{api_url}/releases/tags/{tag}", timeout=API_TIMEOUT)
@@ -72,18 +71,19 @@ class RunbotBuild(models.Model):
                 )
             response.raise_for_status()
         except Exception as e:
-            message = f"Could not upload the dump to the release {tag} of {repo}: {e}"
+            message = f"Could not upload the dump to the release {tag} of {DUMP_RELEASE_REPO}: {e}"
             response = getattr(e, "response", None)
             if response is not None:
-                message += f"\n{response.text[:300]}"
+                # Hide the token before cutting: a cut token would no longer match.
+                message += f"\n{response.text.replace(remote.token, '***')[:300]}"
                 if response.status_code in (401, 403, 404):
                     message += (
-                        f"\nThe token of the {repo} remote must be able to write in the repo: classic with"
+                        f"\nThe token of the {DUMP_RELEASE_REPO} remote must be able to write in the repo: classic with"
                         " the `repo` scope or fine-grained with `Contents: write`."
                     )
             self._log(func, message.replace(remote.token, "***"))
             return False
-        self._log(func, f"Dump uploaded to the release {tag} of {repo} as {asset_name}")
+        self._log(func, f"Dump uploaded to the release {tag} of {DUMP_RELEASE_REPO} as {asset_name}")
         # Earlier builds' dumps, and the empty one a failed upload can leave (GitHub 502). Other files stay.
         left, error = [], None
         for asset in release["assets"]:
@@ -95,6 +95,6 @@ class RunbotBuild(models.Model):
                 left.append(asset["name"])
                 error = e
         if left:
-            message = f"{DELETE_FAILED}: {len(left)} left in the release {tag} of {repo} ({', '.join(left)}): {error}"
+            message = f"{DELETE_FAILED}: {len(left)} left in the release {tag} of {DUMP_RELEASE_REPO} ({', '.join(left)}): {error}"
             self._log(func, message.replace(remote.token, "***"))
         return True
