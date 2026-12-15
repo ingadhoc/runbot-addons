@@ -183,6 +183,11 @@ class RunbotUpgradeRequest(models.Model):
             self.fetch_build_id._log(QUEUE_LOG, f"Turno de bajada: {message}")
         self.write(values)
 
+    def _end(self, state, reason):
+        """Take the request out of the queue, done or failed, and wake the cron to give the turn to the next one."""
+        self.write({"state": state, "end_date": fields.Datetime.now(), "reason": reason or False})
+        self._trigger_queue()
+
     def _give_turn(self):
         for request in self:
             now = fields.Datetime.now()
