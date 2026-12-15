@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="runbot_upgrade_request_view_list" model="ir.ui.view">
+        <field name="name">runbot.upgrade.request.list</field>
+        <field name="model">runbot.upgrade.request</field>
+        <field name="arch" type="xml">
+            <list
+                create="0"
+                decoration-info="state in ('sending', 'processing', 'fetching')"
+                decoration-danger="state == 'failed'"
+                decoration-muted="state == 'cancelled'"
+            >
+                <field name="id"/>
+                <field name="create_date" string="Arrival"/>
+                <field name="version_id"/>
+                <field name="origin_build_id"/>
+                <field name="send_build_id"/>
+                <field name="fetch_build_id"/>
+                <field name="odoo_request_id"/>
+                <field name="odoo_status"/>
+                <field name="state"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="runbot_upgrade_request_view_form" model="ir.ui.view">
+        <field name="name">runbot.upgrade.request.form</field>
+        <field name="model">runbot.upgrade.request</field>
+        <field name="arch" type="xml">
+            <form create="0">
+                <header>
+                    <field name="state" widget="statusbar" statusbar_visible="queued,sending,processing,fetching,done"/>
+                </header>
+                <sheet>
+                    <group>
+                        <group string="Builds">
+                            <field name="origin_build_id"/>
+                            <field name="send_build_id"/>
+                            <field name="fetch_build_id"/>
+                            <field name="version_id"/>
+                        </group>
+                        <group string="Dates">
+                            <field name="create_date" string="Arrival"/>
+                            <field name="send_date"/>
+                            <field name="sent_date"/>
+                            <field name="fetch_date"/>
+                            <field name="end_date"/>
+                        </group>
+                        <group string="upgrade.odoo.com">
+                            <field name="odoo_request_id"/>
+                            <field name="odoo_host"/>
+                            <field name="odoo_token" password="True"/>
+                            <field name="odoo_status"/>
+                            <field name="last_check"/>
+                        </group>
+                    </group>
+                    <field name="reason"/>
+                </sheet>
+            </form>
+        </field>
+    </record>
+
+    <record id="runbot_upgrade_request_action" model="ir.actions.act_window">
+        <field name="name">upgrade.odoo.com queue</field>
+        <field name="res_model">runbot.upgrade.request</field>
+        <field name="view_mode">list,form</field>
+    </record>
+
+    <menuitem
+        id="runbot_upgrade_request_menu"
+        parent="runbot.runbot_menu_upgrade"
+        action="runbot_upgrade_request_action"
+        sequence="40"
+        groups="runbot.group_runbot_admin"
+    />
+</odoo>
