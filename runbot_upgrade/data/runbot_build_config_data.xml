@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="build_config_step_upload_dump_release" model="runbot.build.config.step">
+        <field name="name">upload-dump-release</field>
+        <field name="job_type">python</field>
+        <!-- A python step with no result code is checked like an odoo step, and
+             the first check looks for a log file that a python step never
+             writes. -->
+        <field name="test_enable" eval="False"/>
+        <!-- Only the nightly Fase A: a PR's Fase A has the orchestrator as parent. -->
+        <field name="domain_filter">[('parent_id', '=', False)]</field>
+        <field name="python_code">build._upload_dump_to_release()</field>
+    </record>
+</odoo>

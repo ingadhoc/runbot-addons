@@ -8,6 +8,8 @@ import requests
 from odoo.addons.runbot.tests.common import RunbotCase
 from odoo.tests import tagged
 
+from ..models.runbot_build import DELETE_FAILED
+
 TOKEN = "ghp_not_a_real_token"
 API = "https://api.example.com/repos/base/odoo"
 UPLOAD = "https://uploads.example.com/repos/base/odoo/releases/7/assets"
@@ -34,7 +36,9 @@ class TestUploadDumpToRelease(RunbotCase):
         self.addCleanup(shutil.rmtree, root)
         self.start_patcher("runbot_root", "odoo.addons.runbot.models.runbot.Runbot._root", root)
         self.remote_odoo.token = TOKEN
-        self.build = self.Build.create({"params_id": self.base_params.id})
+        # A Fase A of 19.0 uploads to the release of its target version, base-20.0.
+        params = self.base_params.copy({"version_id": self.Version._get("19.0")})
+        self.build = self.Build.create({"params_id": params.id})
         self.build.local_result = "ok"
         self.zip_path = self.build._path("logs", f"{self.build.dest}-upgraded.zip")
         # RunbotCase makes every path exist; the dump here is a real file.
@@ -53,14 +57,26 @@ class TestUploadDumpToRelease(RunbotCase):
             calls.append((method, url, kwargs))
             return next(answers)
 
-        with patch.object(requests.Session, "request", side_effect=request):
-            self.result = self.build._upload_dump_to_release("base/odoo", "base-20.0")
+        with (
+            patch.object(requests.Session, "request", side_effect=request),
+            patch("odoo.addons.runbot_upgrade.models.runbot_build.DUMP_RELEASE_REPO", "base/odoo"),
+        ):
+            self.result = self.build._upload_dump_to_release()
         self.messages = self.build.log_ids.mapped("message")
         return calls
 
-    def test_replaces_the_assets_of_earlier_builds(self):
+    def test_replaces_the_dumps_of_earlier_builds_only(self):
         calls = self._upload(
-            _response(200, _release([{"id": 70, "name": "base-20.0-1.zip"}])),
+            _response(
+                200,
+                _release(
+                    [
+                        {"id": 70, "name": "base-20.0-1.zip"},
+                        {"id": 71, "name": "notes.txt"},
+                        {"id": 72, "name": "base-20.0-1.zip.bak"},
+                    ]
+                ),
+            ),
             _response(201),
             _response(204),
         )
@@ -93,15 +109,33 @@ class TestUploadDumpToRelease(RunbotCase):
         self.assertTrue(any("Contents: write" in m and "***" in m for m in self.messages), self.messages)
         self.assertFalse([m for m in self.messages if TOKEN in m])
 
-    def test_failed_cleanup_still_reports_the_upload(self):
-        self._upload(
-            _response(200, _release([{"id": 70, "name": "base-20.0-1.zip"}])),
+    def test_failed_cleanup_reports_how_many_dumps_are_left(self):
+        calls = self._upload(
+            _response(200, _release([{"id": 70, "name": "base-20.0-1.zip"}, {"id": 72, "name": "base-20.0-2.zip"}])),
             _response(201),
             _response(404),
+            _response(204),
         )
         self.assertTrue(self.result)
-        self.assertTrue(any(m.startswith("Dump uploaded") and "not all deleted" in m for m in self.messages))
+        # One failed delete does not stop the others.
+        self.assertEqual([url for method, url, _kwargs in calls if method == "DELETE"][-1], f"{API}/releases/assets/72")
+        self.assertTrue(any(m.startswith("Dump uploaded") for m in self.messages))
+        left = [m for m in self.messages if m.startswith(f"{DELETE_FAILED}: 1 left")]
+        self.assertTrue(left and "base-20.0-1.zip" in left[0], self.messages)
+        self.assertEqual((self.build.local_result, set(self.build.log_ids.mapped("level"))), ("ok", {"INFO"}))
         self.assertFalse([m for m in self.messages if "Contents: write" in m])
+
+    def test_nothing_to_upload_unless_the_build_is_green(self):
+        self.build.local_result = "ko"
+        self.assertEqual(self._upload(), [])
+        self.assertFalse(self.result)
+        self.assertEqual(self.messages, ["Nothing uploaded: the build is ko"])
+
+    def test_the_step_calls_the_upload(self):
+        step = self.env.ref("runbot_upgrade.build_config_step_upload_dump_release")
+        with patch.object(type(self.build), "_upload_dump_to_release", autospec=True) as upload:
+            step._run_python(self.build)
+        upload.assert_called_once_with(self.build)
 
     def test_nothing_to_upload_without_the_dump(self):
         os.remove(self.zip_path)

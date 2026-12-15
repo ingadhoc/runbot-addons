@@ -1,24 +1,40 @@
 import os
+import re
 
 from odoo import models
 from odoo.addons.runbot.common import make_github_session
 
 API_TIMEOUT = 30
-UPLOAD_TIMEOUT = 600
+# The step runs inside the builder loop: no other build of the host moves while it uploads.
+UPLOAD_TIMEOUT = 120
+DUMP_RELEASE_REPO = "ingadhoc/odoo-upgrade"
+# notify-nightly-ko looks for this prefix: the dumps pile up in the release.
+DELETE_FAILED = "Could not delete the earlier dumps"
 
 
 class RunbotBuild(models.Model):
     _inherit = "runbot.build"
 
-    def _upload_dump_to_release(self, repo, tag):
-        """Upload logs/<dest>-upgraded.zip to the GitHub release ``tag`` of ``repo``
-        ("owner/name"), creating the release if needed, and delete the assets of earlier builds.
+    def _upload_dump_to_release(self):
+        """Upload logs/<dest>-upgraded.zip of a green Fase A to the GitHub release base-<target version> of
+        DUMP_RELEASE_REPO, creating the release if needed, and delete the dumps of earlier builds.
 
-        Meant for the python code of a config step. It never raises and logs at INFO level:
+        Called by the upload-dump-release step. It never raises and logs at INFO level:
         a WARNING would turn the build to warn, and Fase B only takes green builds.
         """
         self.ensure_one()
         func = "upload_dump_to_release"
+        if self.local_result != "ok":
+            self._log(func, f"Nothing uploaded: the build is {self.local_result}")
+            return False
+        version = self.params_id.version_id.name
+        try:
+            # The Fase A runs on the source version, as in spawn-fase-b.
+            tag = f"base-{int(float(version)) + 1}.0"
+        except ValueError:
+            self._log(func, f"Nothing uploaded: version {version} has no next version")
+            return False
+        repo = DUMP_RELEASE_REPO
         zip_path = self._path("logs", f"{self.dest}-upgraded.zip")
         owner, _sep, repo_name = repo.partition("/")
         remote = (
@@ -67,12 +83,18 @@ class RunbotBuild(models.Model):
                     )
             self._log(func, message.replace(remote.token, "***"))
             return False
-        message = f"Dump uploaded to the release {tag} of {repo} as {asset_name}"
-        try:
-            # Earlier builds' assets, and the empty one a failed upload can leave (GitHub 502).
-            for asset in release["assets"]:
+        self._log(func, f"Dump uploaded to the release {tag} of {repo} as {asset_name}")
+        # Earlier builds' dumps, and the empty one a failed upload can leave (GitHub 502). Other files stay.
+        left, error = [], None
+        for asset in release["assets"]:
+            if not re.fullmatch(rf"{re.escape(tag)}-\d+\.zip", asset["name"]):
+                continue
+            try:
                 session.delete(f"{api_url}/releases/assets/{asset['id']}", timeout=API_TIMEOUT).raise_for_status()
-        except Exception as e:
-            message += f", but the assets of earlier builds were not all deleted: {e}"
-        self._log(func, message.replace(remote.token, "***"))
+            except Exception as e:
+                left.append(asset["name"])
+                error = e
+        if left:
+            message = f"{DELETE_FAILED}: {len(left)} left in the release {tag} of {repo} ({', '.join(left)}): {error}"
+            self._log(func, message.replace(remote.token, "***"))
         return True
