@@ -6,9 +6,12 @@ DROPPED_STEPS = [
     "runbot_upgrade.build_config_step_odoo_send",
     "runbot_upgrade.build_config_step_odoo_fetch",
     "runbot_upgrade.build_config_step_normalize_dump",
+    "runbot_upgrade.build_config_step_upload_dump_release",
+    "runbot_upgrade.build_config_step_spawn_fase_b",
 ]
 DROPPED_STEP_NAMES = ["wait-odoo-turno"]
 QUEUE_SEQUENCE = 102
+NOTIFY_SEQUENCE = 110
 
 
 def migrate(cr, version):
@@ -29,3 +32,5 @@ def migrate(cr, version):
         env["runbot.build.config.step.order"].create(
             {"config_id": config.id, "step_id": queue.id, "sequence": QUEUE_SEQUENCE}
         )
+    notify = env.ref("runbot_upgrade.build_config_step_notify_nightly_ko")
+    config.step_order_ids.filtered(lambda order: order.step_id == notify).sequence = NOTIFY_SEQUENCE

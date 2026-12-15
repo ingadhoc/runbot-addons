@@ -8,7 +8,7 @@ import requests
 from odoo.addons.runbot.tests.common import RunbotCase
 from odoo.tests import tagged
 
-from ..models.runbot_build import DELETE_FAILED
+from ..models.runbot_build import DELETE_FAILED, NIGHTLY_TRIGGER
 
 TOKEN = "ghp_not_a_real_token"
 API = "https://api.example.com/repos/base/odoo"
@@ -35,9 +35,18 @@ class TestUploadDumpToRelease(RunbotCase):
         self.addCleanup(shutil.rmtree, root)
         self.start_patcher("runbot_root", "odoo.addons.runbot.models.runbot.Runbot._root", root)
         self.remote_odoo.token = TOKEN
+        nightly = self.Trigger.create(
+            {
+                "name": NIGHTLY_TRIGGER,
+                "repo_ids": [(4, self.repo_odoo.id)],
+                "config_id": self.default_config.id,
+                "project_id": self.project.id,
+            }
+        )
         # A Fase A of 19.0 uploads to the release of its target version, base-20.0.
-        params = self.base_params.copy({"version_id": self.Version._get("19.0")})
-        self.build = self.Build.create({"params_id": params.id})
+        params = self.base_params.copy({"version_id": self.Version._get("19.0"), "trigger_id": nightly.id})
+        # The fetch build of the nightly chain: a child of the Fase A started by the nightly trigger.
+        self.build = self.Build.create({"params_id": params.id})._add_child({})
         self.build.local_result = "ok"
         self.zip_path = self.build._path("logs", f"{self.build.dest}-upgraded.zip")
         # RunbotCase makes every path exist; the dump here is a real file.
@@ -135,6 +144,13 @@ class TestUploadDumpToRelease(RunbotCase):
         with patch.object(type(self.build), "_upload_dump_to_release", autospec=True) as upload:
             step._run_python(self.build)
         upload.assert_called_once_with(self.build)
+
+    def test_nothing_to_upload_out_of_the_nightly(self):
+        orchestrator = self.Build.create({"params_id": self.base_params.id})
+        self.build.write({"parent_id": orchestrator.id})
+        self.assertEqual(self._upload(), [])
+        self.assertFalse(self.result)
+        self.assertEqual(self.messages, ["Nothing uploaded: not the nightly"])
 
     def test_nothing_to_upload_without_the_dump(self):
         os.remove(self.zip_path)

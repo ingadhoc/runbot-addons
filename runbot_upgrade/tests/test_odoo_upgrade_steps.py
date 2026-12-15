@@ -3,17 +3,20 @@ import os
 import re
 import shutil
 import tempfile
+from unittest.mock import patch
 
+import requests
+from odoo import fields
 from odoo.tests import tagged
 
-from ..models.runbot_build import NO_TURN
-from .common import HOST, ODOO_HOST, ODOO_TOKEN, UpgradeQueueCase
+from ..models.runbot_build import FASE_B_CONFIG, NIGHTLY_KO_WEBHOOK_PARAM, NIGHTLY_TRIGGER, NO_TURN
+from ..models.runbot_upgrade_request import ODOO_WAIT_LIMIT
+from .common import HOST, ODOO_HOST, ODOO_TOKEN, UpgradeQueueCase, odoo_response
 
 CONTRACT = "not-a-real-contract"
 
 
-@tagged("-at_install", "post_install")
-class TestOdooUpgradeSteps(UpgradeQueueCase):
+class OdooStepsCase(UpgradeQueueCase):
     def setUp(self):
         super().setUp()
         root = tempfile.mkdtemp()
@@ -73,6 +76,9 @@ class TestOdooUpgradeSteps(UpgradeQueueCase):
     def _cron_woken(self):
         return self.env["ir.cron.trigger"].search_count([("cron_id", "=", self.cron.id)])
 
+
+@tagged("-at_install", "post_install")
+class TestOdooUpgradeSteps(OdooStepsCase):
     def test_queue_step_publishes_the_database_that_goes_to_odoo(self):
         origin = self._origin()
         params = origin._odoo_queue_docker_params("queue.txt")
@@ -330,3 +336,261 @@ class TestOdooUpgradeSteps(UpgradeQueueCase):
                     with self.subTest(step=step.name, method=method):
                         self.assertTrue(hasattr(self.Build, method))
             self.assertEqual(len((step.python_code or "").strip().splitlines()), 1, step.name)
+
+
+WEBHOOK = "https://hooks.example.com/web/hook/not-a-real-secret"
+
+
+@tagged("-at_install", "post_install")
+class TestFaseBSteps(OdooStepsCase):
+    """The steps after the download: Fase B, canonical base, release and notice."""
+
+    def setUp(self):
+        super().setUp()
+        self.nightly_trigger = self.Trigger.create(
+            {
+                "name": NIGHTLY_TRIGGER,
+                "repo_ids": [(4, self.repo_odoo.id)],
+                "config_id": self.default_config.id,
+                "project_id": self.project.id,
+            }
+        )
+        self.nightly_params = self.base_params.copy({"trigger_id": self.nightly_trigger.id})
+        self.fase_b_config = self.Config.search([("name", "=", FASE_B_CONFIG)], limit=1) or self.Config.create(
+            {"name": FASE_B_CONFIG}
+        )
+        self.normalize_step = self.env.ref("runbot_upgrade.build_config_step_normalize_dump")
+
+    def _fetched(self, origin=None):
+        """A chain whose fetch build brought the database back and normalized it."""
+        request = self._queued(origin)
+        request.state = "sending"
+        send = request.send_build_id
+        self._write(
+            send,
+            "create_response.json",
+            {"result": {"token": ODOO_TOKEN, "assigned_host_uri": ODOO_HOST, "request_id": 4242}},
+        )
+        self._write(send, "process_response.json", {"result": {}})
+        send._odoo_send_results("send.txt")
+        request.state = "fetching"
+        fetch = request.fetch_build_id
+        fetch.write({"host": HOST, "local_state": "testing"})
+        os.makedirs(fetch._path("logs", "upgraded.dump"))
+        fetch._odoo_fetch_results("fetch.txt")
+        self._write(fetch, f"logs/{fetch.dest}-upgraded.zip")
+        return request
+
+    def test_pr_fase_b_hangs_from_the_fetch_build_with_the_stack_of_the_orchestrator(self):
+        orchestrator = self._root()
+        orchestrator_params = self.base_params.copy(
+            {"version_id": self.Version._get("20.0").id, "config_data": {"db_name": "upgrading"}}
+        )
+        orchestrator.params_id = orchestrator_params
+        origin = orchestrator._add_child({"version_id": self.Version._get("19.0").id})
+        origin.write({"host": HOST, "local_state": "testing"})
+        self.env["runbot.database"].create({"name": f"{origin.dest}-all", "build_id": origin.id})
+        fetch = self._fetched(origin).fetch_build_id
+        fetch._spawn_fase_b()
+        fase_b = fetch.children_ids
+        self.assertEqual(len(fase_b), 1)
+        self.assertEqual(
+            (fase_b.config_id, fase_b.orphan_result, fase_b.version_id),
+            (self.fase_b_config, False, orchestrator_params.version_id),
+        )
+        self.assertEqual(fase_b.params_id.config_data.dict, {"db_name": "upgrading", "dump_build_id": fetch.id})
+        self.assertTrue(any(m.startswith("Fase B creada") for m in self._messages(fetch)))
+
+    def test_pr_fase_b_needs_the_zip(self):
+        orchestrator = self._root()
+        origin = orchestrator._add_child({})
+        origin.write({"host": HOST, "local_state": "testing"})
+        self.env["runbot.database"].create({"name": f"{origin.dest}-all", "build_id": origin.id})
+        fetch = self._fetched(origin).fetch_build_id
+        os.remove(fetch._path("logs", f"{fetch.dest}-upgraded.zip"))
+        fetch._spawn_fase_b()
+        self.assertFalse(fetch.children_ids)
+        self.assertEqual(fetch.local_result, "ko")
+
+    def test_nightly_fase_b_is_an_orphan_on_the_target_version_with_the_branch_heads(self):
+        version_20 = self.Version._get("20.0")
+        trigger_b = self.Trigger.create(
+            {
+                "name": "[20.0] Saas Upgrade",
+                "repo_ids": [(4, self.repo_odoo.id)],
+                "config_id": self.default_config.id,
+                "project_id": self.project.id,
+            }
+        )
+        bundle = self.Bundle.create({"name": "20.0", "project_id": self.project.id, "is_base": True})
+        # The batch has an older commit: the Fase B takes the head of the branch.
+        head = self.Commit.create(
+            {
+                "name": "dfdfdf",
+                "repo_id": self.repo_odoo.id,
+                "date": "2026-12-01",
+                "subject": "Newer",
+                "author": "someone",
+            }
+        )
+        self.branch_odoo.head = head
+        link = self.env["runbot.commit.link"].create(
+            {"commit_id": self.initial_server_commit.id, "branch_id": self.branch_odoo.id, "match_type": "head"}
+        )
+        self.Batch.create({"bundle_id": bundle.id, "state": "done", "commit_link_ids": [(6, 0, link.ids)]})
+        origin = self._origin(params_id=self.nightly_params.copy({"version_id": self.Version._get("19.0").id}).id)
+        fetch = self._fetched(origin).fetch_build_id
+        fetch._spawn_fase_b()
+        fase_b = fetch.children_ids
+        self.assertEqual(len(fase_b), 1, self._messages(fetch))
+        self.assertEqual(
+            (fase_b.config_id, fase_b.orphan_result, fase_b.version_id, fase_b.params_id.trigger_id),
+            (self.fase_b_config, True, version_20, trigger_b),
+        )
+        self.assertEqual(fase_b.params_id.config_data["dump_build_id"], fetch.id)
+        self.assertEqual(fase_b.params_id.commit_link_ids.commit_id, head)
+        self.assertIn("1 commits (1 movidos a la punta de su rama)", self._messages(fetch)[-1])
+
+    def test_nightly_without_its_trigger_only_logs(self):
+        origin = self._origin(params_id=self.nightly_params.id)
+        fetch = self._fetched(origin).fetch_build_id
+        fetch._spawn_fase_b()
+        self.assertFalse(fetch.children_ids)
+        self.assertEqual(fetch.local_result, "ok", "the canonical base stays green")
+        self.assertTrue(any(m.startswith("Nightly: no se crea Fase B") for m in self._messages(fetch)))
+
+    def _green(self, params, normalized=True, **values):
+        build = self._root(params_id=params.id, local_state="done", **values)
+        if normalized:
+            self.env["runbot.build.job"].create(
+                {"build_id": build.id, "config_step_id": self.normalize_step.id, "name": self.normalize_step.name}
+            )
+        return build
+
+    def test_canonical_base_is_the_newest_build_that_normalized_its_dump(self):
+        source = self.nightly_params.copy({"version_id": self.Version._get("19.0").id})
+        old_fase_a = self._green(source)
+        fetch = self._green(source, job_end=fields.Datetime.subtract(fields.Datetime.now(), days=10))
+        # The Fase A and the send build of the chain, and the next Fase A, have no zip.
+        self._green(source, normalized=False)
+        self._green(source, normalized=False)
+        fase_b = self._root(params_id=self.base_params.copy({"version_id": self.Version._get("20.0").id}).id)
+        params = fase_b._restore_migration_docker_params("restore.txt")
+        self.assertIn(
+            f"wget --retry-on-host-error {fetch._http_log_url()}{fetch.dest}-upgraded.zip", params["cmd"].cmd[0]
+        )
+        self.assertIn(f"último build verde de {NIGHTLY_TRIGGER} en 19.0", self._messages(fase_b)[0])
+        self.assertEqual(fetch.gc_delay, 10 + 30)
+        self.assertNotEqual(old_fase_a, fetch)
+        self.assertEqual(fase_b.database_ids.mapped("name"), [f"{fase_b.dest}-upgrading"])
+
+    def test_canonical_base_falls_back_to_any_fase_a(self):
+        pr_fetch = self._green(self.base_params.copy({"version_id": self.Version._get("19.0").id}))
+        fase_b = self._root(params_id=self.base_params.copy({"version_id": self.Version._get("20.0").id}).id)
+        params = fase_b._restore_migration_docker_params("restore.txt")
+        self.assertIn(f"{pr_fetch.dest}-upgraded.zip", params["cmd"].cmd[0])
+        self.assertIn("última Fase A verde", self._messages(fase_b)[0])
+
+    def test_fase_b_of_a_chain_restores_its_fetch_build(self):
+        fetch = self._green(self.base_params, normalized=False)
+        fase_b = self._root(params_id=self.base_params.copy({"config_data": {"dump_build_id": fetch.id}}).id)
+        params = fase_b._restore_migration_docker_params("restore.txt")
+        self.assertIn(f"{fetch.dest}-upgraded.zip", params["cmd"].cmd[0])
+        self.assertEqual(fetch.gc_delay, 0, "only the canonical base is kept longer")
+        self._write(fase_b, "logs/restore.txt", "### restore successful\n")
+        self.assertEqual(fase_b._restore_migration_results(fase_b._path("logs", "restore.txt")), {})
+
+    def test_fase_b_without_a_base_stops(self):
+        fase_b = self._root(params_id=self.base_params.copy({"version_id": self.Version._get("20.0").id}).id)
+        self.assertIsNone(fase_b._restore_migration_docker_params("restore.txt"))
+        self.assertEqual((fase_b.local_state, fase_b.local_result), ("done", "ko"))
+
+    def _notify(self, build, answer=200):
+        calls = []
+
+        def post(url, **kwargs):
+            calls.append((url, kwargs))
+            if isinstance(answer, Exception):
+                raise answer
+            return odoo_response({}, answer)
+
+        with patch("odoo.addons.runbot_upgrade.models.runbot_build.requests.post", side_effect=post):
+            build._notify_nightly_ko()
+        return calls
+
+    def test_notice_names_the_build_of_the_chain_that_failed(self):
+        self.env["ir.config_parameter"].sudo().set_param(NIGHTLY_KO_WEBHOOK_PARAM, WEBHOOK)
+        origin = self._origin(params_id=self.nightly_params.copy({"version_id": self.Version._get("19.0").id}).id)
+        request = self._fetched(origin)
+        fase_b = request.fetch_build_id._add_child({"config_id": self.fase_b_config.id})
+        for build, phase in [
+            (origin, "Fase A"),
+            (request.send_build_id, "Fase A, envío"),
+            (request.fetch_build_id, "Fase A, bajada"),
+            (fase_b, "Fase B"),
+        ]:
+            with self.subTest(phase=phase):
+                build._log("test", f"boom in {phase}", level="ERROR")
+                calls = self._notify(build)
+                self.assertEqual(len(calls), 1)
+                url, kwargs = calls[0]
+                self.assertEqual(url, WEBHOOK)
+                self.assertEqual(kwargs["json"]["phase"], phase)
+                self.assertEqual(kwargs["json"]["error"], f"boom in {phase}")
+                self.assertTrue(kwargs["json"]["build_url"].endswith(f"/runbot/build/{build.id}"))
+                self.assertIn("Aviso al canal del equipo: HTTP 200", self._messages(build))
+
+    def test_notice_needs_the_nightly_a_failure_and_the_parameter(self):
+        origin = self._origin(params_id=self.nightly_params.id)
+        self.assertEqual(self._notify(origin), [])
+        self.assertIn("Nightly en ok: no se avisa", self._messages(origin))
+        origin._log("test", "boom", level="ERROR")
+        self.assertEqual(self._notify(origin), [])
+        self.assertIn(f"Falta el parámetro {NIGHTLY_KO_WEBHOOK_PARAM}: no se avisa", self._messages(origin))
+        self.env["ir.config_parameter"].sudo().set_param(NIGHTLY_KO_WEBHOOK_PARAM, WEBHOOK)
+        pr_build = self._origin()
+        pr_build._log("test", "boom", level="ERROR")
+        self.assertEqual(self._notify(pr_build), [])
+        self.assertIn("No es la nightly: no se avisa", self._messages(pr_build))
+
+    def test_notice_of_a_green_build_that_could_not_upload_the_dump(self):
+        self.env["ir.config_parameter"].sudo().set_param(NIGHTLY_KO_WEBHOOK_PARAM, WEBHOOK)
+        origin = self._origin(params_id=self.nightly_params.id)
+        origin._log("upload_dump_to_release", "Could not upload the dump to the release base-20.0")
+        calls = self._notify(origin)
+        self.assertEqual(calls[0][1]["json"]["error"], "Could not upload the dump to the release base-20.0")
+        self.assertEqual(origin.local_result, "ok")
+
+    def test_notice_never_logs_the_webhook(self):
+        self.env["ir.config_parameter"].sudo().set_param(NIGHTLY_KO_WEBHOOK_PARAM, WEBHOOK)
+        origin = self._origin(params_id=self.nightly_params.id)
+        origin._log("test", "boom", level="ERROR")
+        self._notify(origin, requests.ConnectionError(f"Max retries exceeded with url: {WEBHOOK}"))
+        messages = self._messages(origin)
+        self.assertTrue(any(m.startswith("No se pudo avisar al canal del equipo") for m in messages))
+        self.assertFalse([m for m in messages if "not-a-real-secret" in m or "hooks.example.com/web" in m], messages)
+        self.assertEqual(origin.local_result, "ko", "the notice changes nothing")
+
+    def test_notice_of_a_nightly_request_cancelled_in_the_queue(self):
+        self.env["ir.config_parameter"].sudo().set_param(NIGHTLY_KO_WEBHOOK_PARAM, WEBHOOK)
+        self._queue(self._root())
+        self.Request._cron_process_queue()
+        late = self._queued(self._origin(params_id=self.nightly_params.id))
+        late.send_build_id.local_state = "pending"
+        self.env.cr.execute(
+            "UPDATE runbot_upgrade_request SET create_date = %s WHERE id = %s",
+            [fields.Datetime.subtract(fields.Datetime.now(), seconds=ODOO_WAIT_LIMIT + 60), late.id],
+        )
+        late.invalidate_recordset(["create_date"])
+        calls = []
+
+        def post(url, **kwargs):
+            calls.append((url, kwargs))
+            return odoo_response({})
+
+        with patch("odoo.addons.runbot_upgrade.models.runbot_build.requests.post", side_effect=post):
+            self.Request._cron_process_queue()
+        self.assertEqual(late.state, "cancelled")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1]["json"]["phase"], "Fase A, envío")
+        self.assertIn("min en la fila de upgrade.odoo.com", calls[0][1]["json"]["error"])

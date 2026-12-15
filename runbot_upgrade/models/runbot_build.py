@@ -2,6 +2,7 @@ import json
 import os
 import re
 
+import requests
 from odoo import fields, models
 from odoo.addons.runbot.common import DEFAULT_MAX_FILE_SIZE, make_github_session
 from odoo.addons.runbot.container import Command
@@ -34,6 +35,13 @@ TIMEOUT_MSG = (
     " con el mismo contrato. No es del PR."
 )
 RELAUNCH_MSG = "Relanzar desde el orquestador o la nightly: vuelve a la fila de upgrade.odoo.com."
+NORMALIZE_STEP = "runbot_upgrade.build_config_step_normalize_dump"
+NIGHTLY_TRIGGER = "Base Pre Upgrade"
+NIGHTLY_KO_WEBHOOK_PARAM = "runbot_upgrade.nightly_ko_webhook"
+# Looked up by name: the config is still written by hand in runbot.
+FASE_B_CONFIG = "Upgrade to current with test"
+# Runbot drops the zip at gc_date (job_end + db_gc_days + gc_delay): a restore renews the canonical base.
+CANONICAL_KEEP_DAYS = 30
 
 
 class RunbotBuild(models.Model):
@@ -48,6 +56,9 @@ class RunbotBuild(models.Model):
         """
         self.ensure_one()
         func = "upload_dump_to_release"
+        if self.top_parent.params_id.trigger_id.name != NIGHTLY_TRIGGER:
+            self._log(func, "Nothing uploaded: not the nightly")
+            return False
         if self.local_result != "ok":
             self._log(func, f"Nothing uploaded: the build is {self.local_result}")
             return False
@@ -601,3 +612,279 @@ echo "normalized zip ready: {zip_path}"
             return {}
         self._log("normalize", "No se generó el zip normalizado", level="ERROR")
         return {"local_result": "ko"}
+
+    # --- Fase B, release and notice -----------------------------------------
+
+    def _spawn_fase_b(self):
+        """spawn-fase-b step, the last of the fetch build: create the Fase B on the zip just made, with
+        dump_build_id = this build. In a PR, a child of the fetch build with the stack of the orchestrator, the
+        parent of the Fase A. In the nightly, an orphan child on the target version with the head of each branch:
+        any failure there is only logged, because the Fase A must stay green, it is the canonical base."""
+        self.ensure_one()
+        func = "spawn-fase-b"
+        fase_b_config = self.env["runbot.build.config"].search([("name", "=", FASE_B_CONFIG)], limit=1)
+        request = self._get_odoo_fetch_request()
+        zip_rel_path = f"logs/{self.dest}-upgraded.zip"
+        if not request:
+            self._log(func, "Este build no viene de la fila de upgrade.odoo.com: no se crea Fase B", level="ERROR")
+            self._kill(result="ko")
+            return
+        parent = request.origin_build_id.parent_id
+        if not parent:
+            self._spawn_nightly_fase_b(fase_b_config, zip_rel_path)
+        elif not fase_b_config:
+            self._log(func, f"No existe la config {FASE_B_CONFIG}: no se crea Fase B", level="ERROR")
+            self._kill(result="ko")
+        elif not self._is_file(zip_rel_path):
+            self._log(func, f"No existe {zip_rel_path}: no se crea Fase B", level="ERROR")
+            self._kill(result="ko")
+        else:
+            pparams = parent.params_id
+            config_data = dict(pparams.config_data or {})
+            config_data["dump_build_id"] = self.id
+            child = self._add_child(
+                {
+                    "config_id": fase_b_config.id,
+                    "version_id": pparams.version_id.id,
+                    "dockerfile_id": pparams.dockerfile_id.id,
+                    "config_data": config_data,
+                    "commit_link_ids": [(6, 0, pparams.commit_link_ids.ids)],
+                },
+                description=f"Fase B sobre el zip de la Fase A {self.id} (siembra del PR)",
+            )
+            self._log(
+                func,
+                "Fase B creada: build [%s](%s), restaura %s-upgraded.zip de este build",
+                child.id,
+                child.build_url,
+                self.dest,
+                log_type="markdown",
+            )
+
+    def _spawn_nightly_fase_b(self, fase_b_config, zip_rel_path):
+        func = "spawn-fase-b"
+        try:
+            params = self.params_id
+            target_name = "%d.0" % (int(float(params.version_id.name)) + 1)
+            version = self.env["runbot.version"].search([("name", "=", target_name)], limit=1)
+            trigger_b = self.env["runbot.trigger"].search(
+                [("project_id", "=", params.project_id.id), ("name", "=", f"[{target_name}] Saas Upgrade")], limit=1
+            )
+            bundle_dst = self.env["runbot.bundle"].search(
+                [("project_id", "=", params.project_id.id), ("name", "=", target_name), ("is_base", "=", True)], limit=1
+            )
+            repos_b = trigger_b.repo_ids | trigger_b.dependency_ids
+            batch_dst = self.env["runbot.batch"]
+            if bundle_dst and repos_b:
+                candidates = self.env["runbot.batch"].search(
+                    [("bundle_id", "=", bundle_dst.id), ("state", "=", "done")], order="id desc", limit=100
+                )
+                for candidate in candidates:
+                    if not (repos_b - candidate.commit_link_ids.mapped("commit_id.repo_id")):
+                        batch_dst = candidate
+                        break
+            if not (fase_b_config and version and trigger_b and batch_dst):
+                self._log(
+                    func,
+                    "Nightly: no se crea Fase B en %s (config %s, version %s, trigger %s, batch %s)"
+                    % (target_name, fase_b_config.id, version.id, trigger_b.id, batch_dst.id),
+                )
+                return
+            if not self._is_file(zip_rel_path):
+                self._log(func, f"Nightly: no existe {zip_rel_path}, no se crea Fase B")
+                return
+            link_ids = []
+            fresh = 0
+            for link in batch_dst.commit_link_ids.filtered(lambda link: link.commit_id.repo_id in repos_b):
+                head = link.branch_id.head
+                if head and head != link.commit_id:
+                    link = self.env["runbot.commit.link"].create(
+                        {"commit_id": head.id, "branch_id": link.branch_id.id, "match_type": link.match_type}
+                    )
+                    fresh += 1
+                link_ids.append(link.id)
+            child = self._add_child(
+                {
+                    "config_id": fase_b_config.id,
+                    "trigger_id": trigger_b.id,
+                    "version_id": version.id,
+                    "dockerfile_id": version.dockerfile_id.id,
+                    # Same keys as a PR's Fase B: db <dest>-upgrading, no pip install of requirements.
+                    "config_data": {"db_name": "upgrading", "skip_requirements": True, "dump_build_id": self.id},
+                    "commit_link_ids": [(6, 0, link_ids)],
+                },
+                orphan=True,
+                description=f"Fase B nocturna sobre el zip de la Fase A {self.id} ({target_name}, puntas de rama)",
+            )
+            self._log(
+                func,
+                "Nightly: Fase B creada: build [%s](%s) en %s, %s commits (%s movidos a la punta de su rama)",
+                child.id,
+                child.build_url,
+                target_name,
+                len(link_ids),
+                fresh,
+                log_type="markdown",
+            )
+        except Exception as e:
+            self._log(func, f"Nightly: no se pudo crear la Fase B: {e!r}")
+
+    def _restore_migration_docker_params(self, log_path):
+        """docker_params of the restore-migration step, the first of the Fase B: restore the zip of the Fase A of the
+        same chain (config_data dump_build_id) or the canonical base, the newest green build of the source version
+        that normalized its dump, first of the nightly and else of any Fase A."""
+        self.ensure_one()
+        func = "restore-dynamic"
+        if self.local_result == "ko":
+            return None
+        params = self.params_id
+        dump_build_id = params.config_data.get("dump_build_id")
+        if dump_build_id:
+            ref_build = self.browse(int(dump_build_id)).exists()
+            source = f"Fase A del mismo batch (dump_build_id={dump_build_id})"
+        else:
+            target_name = params.version_id.name
+            if target_name == "master":
+                base_bundles = self.env["runbot.bundle"].search(
+                    [("project_id", "=", params.project_id.id), ("is_base", "=", True)]
+                )
+                numbers = [int(float(b.name)) for b in base_bundles if b.name.replace(".", "", 1).isdigit()]
+                target_major = max(numbers) + 1
+            else:
+                target_major = int(float(target_name))
+            source_name = "%d.0" % (target_major - 1)
+            # Only a build that normalized its dump has the zip: never the Fase A that queued it nor its send build.
+            green = [
+                ("params_id.version_id.name", "=", source_name),
+                ("local_state", "=", "done"),
+                ("local_result", "=", "ok"),
+                ("job_ids.config_step_id", "=", self.env.ref(NORMALIZE_STEP).id),
+            ]
+            nightly = self.env["runbot.trigger"].search(
+                [("name", "=", NIGHTLY_TRIGGER), ("project_id", "=", params.project_id.id)], limit=1
+            )
+            ref_build = self.search([("params_id.trigger_id", "=", nightly.id), *green], order="id desc", limit=1)
+            source = f"último build verde de {NIGHTLY_TRIGGER} en {source_name}"
+            if not ref_build:
+                ref_build = self.search(
+                    [("params_id.project_id", "=", params.project_id.id), *green], order="id desc", limit=1
+                )
+                source = f"sin {NIGHTLY_TRIGGER} verde en {source_name}: última Fase A verde"
+        if not ref_build:
+            self._log(func, f"No hay build para restaurar ({source})", level="ERROR")
+            self._kill(result="ko")
+            return None
+        zip_name = f"{ref_build.dest}-upgraded.zip"
+        dump_url = f"{ref_build._http_log_url()}{zip_name}"
+        self._log(
+            func,
+            "Restaurando [%s](%s) del build [%s](%s) — %s",
+            zip_name,
+            dump_url,
+            ref_build.id,
+            ref_build.build_url,
+            source,
+            log_type="markdown",
+        )
+        restore_db_name = "%s-%s" % (self.dest, params.config_data.get("db_name") or "upgrading")
+        # Runbot 19 has no _local_pg_createdb: the container creates the database.
+        db_template = self.env["ir.config_parameter"].sudo().get_param("runbot.runbot_db_template", default="template0")
+        self.env["runbot.database"].create({"name": restore_db_name, "build_id": self.id})
+        cmd = " && ".join(
+            [
+                "mkdir /data/build/restore",
+                "cd /data/build/restore",
+                f"wget --retry-on-host-error {dump_url}",
+                f"unzip -q {zip_name}",
+                'echo "### restoring filestore"',
+                f"mkdir -p /data/build/datadir/filestore/{restore_db_name}",
+                f"mv filestore/* /data/build/datadir/filestore/{restore_db_name}",
+                'echo "### restoring db"',
+                f"createdb {restore_db_name} -T {db_template}",
+                f"psql -q {restore_db_name} < dump.sql",
+                'echo "### performing an analyze"',
+                f'psql -q -d {restore_db_name} -c "ANALYZE;"',
+                "cd /data/build",
+                'echo "### cleaning"',
+                "rm -r restore",
+                'echo "### listing modules"',
+                f"psql {restore_db_name} -c \"select name from ir_module_module where state = 'installed'\" -t -A"
+                " > /data/build/logs/restore_modules_installed.txt",
+                'echo "### restore" "successful"',
+            ]
+        )
+        if not dump_build_id and ref_build.job_end:
+            keep_delay = (fields.Datetime.now() - ref_build.job_end).days + CANONICAL_KEEP_DAYS
+            if keep_delay > (ref_build.gc_delay or 0):
+                ref_build.gc_delay = keep_delay
+                self._log(
+                    func,
+                    f"Base canónica {ref_build.id}: gc_delay {keep_delay}, se conserva al menos"
+                    f" {CANONICAL_KEEP_DAYS} días más",
+                )
+        return {
+            "cmd": Command([], [cmd], []),
+            "log_path": log_path,
+            "build_dir": self._path(),
+            "container_name": self._get_docker_name(),
+            "network_enabled": True,
+        }
+
+    def _restore_migration_results(self, log_path):
+        self.ensure_one()
+        if self.local_result == "ko" or "### restore successful" in self._odoo_read(log_path):
+            return {}
+        self._log("restore-migration", "El restore no completó", level="ERROR")
+        return {"local_result": "ko"}
+
+    def _nightly_phase(self):
+        config = self.params_id.config_id
+        if config == self.env.ref(SEND_CONFIG):
+            return "Fase A, envío"
+        if config == self.env.ref(FETCH_CONFIG):
+            return "Fase A, bajada"
+        return "Fase B" if self.parent_id else "Fase A"
+
+    def _notify_nightly_ko(self):
+        """notify-nightly-ko step: post in the team channel, by the webhook of the parameter
+        NIGHTLY_KO_WEBHOOK_PARAM, when a build of the nightly upgrade ends in ko, or when upload-dump-release could
+        not upload the dump or delete the earlier ones (the build stays green). It never makes the build fail and
+        never logs the webhook URL: runbot logs are public and so is this repo."""
+        self.ensure_one()
+        func = "notify-nightly-ko"
+        url = self.env["ir.config_parameter"].sudo().get_param(NIGHTLY_KO_WEBHOOK_PARAM) or ""
+        try:
+            logs = self.env["ir.logging"].sudo()
+            upload_error = logs.search(
+                [
+                    ("build_id", "=", self.id),
+                    ("func", "=", "upload_dump_to_release"),
+                    ("message", "=like", "Could not%"),
+                ],
+                order="id",
+                limit=1,
+            )
+            if self.top_parent.params_id.trigger_id.name != NIGHTLY_TRIGGER:
+                self._log(func, "No es la nightly: no se avisa")
+            elif self.local_result != "ko" and not upload_error:
+                self._log(func, f"Nightly en {self.local_result}: no se avisa")
+            elif not url:
+                self._log(func, f"Falta el parámetro {NIGHTLY_KO_WEBHOOK_PARAM}: no se avisa")
+            else:
+                # A ko build uploads nothing, so the two cases never meet.
+                first_error = upload_error or logs.search(
+                    [("build_id", "=", self.id), ("level", "=", "ERROR")], order="id", limit=1
+                )
+                payload = {
+                    "version": self.params_id.version_id.name,
+                    "phase": self._nightly_phase(),
+                    "build_url": f"{self.get_base_url()}/runbot/build/{self.id}",
+                    "error": (first_error.message or "")[:300],
+                }
+                response = requests.post(url, json=payload, timeout=API_TIMEOUT)
+                self._log(func, f"Aviso al canal del equipo: HTTP {response.status_code}")
+        except Exception as e:
+            message = repr(e)
+            if url:
+                message = message.replace(url, "***").replace(url.rstrip("/").split("/")[-1], "***")
+            self._log(func, f"No se pudo avisar al canal del equipo: {message}")
