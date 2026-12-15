@@ -11,4 +11,67 @@
         <field name="domain_filter">[('parent_id', '=', False)]</field>
         <field name="python_code">build._upload_dump_to_release()</field>
     </record>
+
+    <!-- The Fase A in three builds: the Fase A (config "Upgarde db") queues its
+         request to upgrade.odoo.com, the send build sends the database on its
+         turn and the fetch build brings it back. -->
+    <record id="build_config_step_odoo_queue" model="runbot.build.config.step">
+        <field name="name">queue-odoo-upgrade</field>
+        <field name="job_type">python</field>
+        <field name="test_enable" eval="False"/>
+        <field name="cpu_limit">600</field>
+        <field name="python_code">docker_params = build._odoo_queue_docker_params(log_path)</field>
+        <field name="python_result_code">return_value = build._odoo_queue_results(log_path)</field>
+    </record>
+
+    <!-- Adopted by the 19.0.1.1.0 migration from the steps written by hand in
+         runbot, with their names: the logs keep them. -->
+    <record id="build_config_step_odoo_send" model="runbot.build.config.step">
+        <field name="name">send-db-to-upgrade</field>
+        <field name="job_type">python</field>
+        <field name="test_enable" eval="False"/>
+        <field name="cpu_limit">3600</field>
+        <field name="break_before_if_ko" eval="False"/>
+        <field name="break_after_if_ko" eval="False"/>
+        <field name="python_code">docker_params = build._odoo_send_docker_params(log_path)</field>
+        <field name="python_result_code">return_value = build._odoo_send_results(log_path)</field>
+    </record>
+
+    <record id="build_config_step_odoo_fetch" model="runbot.build.config.step">
+        <field name="name">get-db-from-odoo</field>
+        <field name="job_type">python</field>
+        <field name="test_enable" eval="False"/>
+        <field name="cpu_limit">7200</field>
+        <field name="break_before_if_ko" eval="False"/>
+        <field name="break_after_if_ko" eval="False"/>
+        <field name="python_code">docker_params = build._odoo_fetch_docker_params(log_path)</field>
+        <field name="python_result_code">return_value = build._odoo_fetch_results(log_path)</field>
+    </record>
+
+    <record id="build_config_step_normalize_dump" model="runbot.build.config.step">
+        <field name="name">normalize-upgraded-dump</field>
+        <field name="job_type">python</field>
+        <field name="test_enable" eval="False"/>
+        <field name="cpu_limit">3600</field>
+        <field name="break_before_if_ko" eval="False"/>
+        <field name="break_after_if_ko" eval="False"/>
+        <field name="python_code">docker_params = build._normalize_dump_docker_params(log_path)</field>
+        <field name="python_result_code">return_value = build._normalize_dump_results(log_path)</field>
+    </record>
+
+    <record id="build_config_odoo_send" model="runbot.build.config">
+        <field name="name">Upgrade db: send to Odoo</field>
+        <field name="description">Fase A, 2 of 3: restores the database of the Fase A and sends it to upgrade.odoo.com on its turn.</field>
+        <field name="step_order_ids" eval="[(5, 0, 0),
+            (0, 0, {'sequence': 10, 'step_id': ref('runbot.runbot_build_config_step_restore')}),
+            (0, 0, {'sequence': 20, 'step_id': ref('build_config_step_odoo_send')})]"/>
+    </record>
+
+    <record id="build_config_odoo_fetch" model="runbot.build.config">
+        <field name="name">Upgrade db: fetch from Odoo</field>
+        <field name="description">Fase A, 3 of 3: brings the upgraded database back from upgrade.odoo.com on its turn.</field>
+        <field name="step_order_ids" eval="[(5, 0, 0),
+            (0, 0, {'sequence': 10, 'step_id': ref('build_config_step_odoo_fetch')}),
+            (0, 0, {'sequence': 20, 'step_id': ref('build_config_step_normalize_dump')})]"/>
+    </record>
 </odoo>
