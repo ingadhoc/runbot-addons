@@ -7,8 +7,8 @@
              the first check looks for a log file that a python step never
              writes. -->
         <field name="test_enable" eval="False"/>
-        <!-- Only the nightly Fase A: a PR's Fase A has the orchestrator as parent. -->
-        <field name="domain_filter">[('parent_id', '=', False)]</field>
+        <!-- The method uploads only in the nightly: the step runs in the fetch build, which has a parent. -->
+        <field name="domain_filter" eval="False"/>
         <field name="python_code">build._upload_dump_to_release()</field>
     </record>
 
@@ -59,12 +59,44 @@
         <field name="python_result_code">return_value = build._normalize_dump_results(log_path)</field>
     </record>
 
+    <record id="build_config_step_spawn_fase_b" model="runbot.build.config.step">
+        <field name="name">spawn-fase-b</field>
+        <field name="job_type">python</field>
+        <field name="test_enable" eval="False"/>
+        <field name="break_before_if_ko" eval="True"/>
+        <field name="break_after_if_ko" eval="False"/>
+        <field name="description" eval="False"/>
+        <field name="python_code">build._spawn_fase_b()</field>
+        <field name="python_result_code">return_value = {}</field>
+    </record>
+
+    <record id="build_config_step_restore_migration" model="runbot.build.config.step">
+        <field name="name">restore-migration</field>
+        <field name="job_type">python</field>
+        <field name="test_enable" eval="False"/>
+        <field name="break_before_if_ko" eval="False"/>
+        <field name="break_after_if_ko" eval="False"/>
+        <field name="python_code">docker_params = build._restore_migration_docker_params(log_path)</field>
+        <field name="python_result_code">return_value = build._restore_migration_results(log_path)</field>
+    </record>
+
+    <record id="build_config_step_notify_nightly_ko" model="runbot.build.config.step">
+        <field name="name">notify-nightly-ko</field>
+        <field name="job_type">python</field>
+        <field name="test_enable" eval="False"/>
+        <field name="break_before_if_ko" eval="False"/>
+        <field name="break_after_if_ko" eval="False"/>
+        <field name="python_code">build._notify_nightly_ko()</field>
+        <field name="python_result_code">return_value = {}</field>
+    </record>
+
     <record id="build_config_odoo_send" model="runbot.build.config">
         <field name="name">Upgrade db: send to Odoo</field>
         <field name="description">Fase A, 2 of 3: restores the database of the Fase A and sends it to upgrade.odoo.com on its turn.</field>
         <field name="step_order_ids" eval="[(5, 0, 0),
             (0, 0, {'sequence': 10, 'step_id': ref('runbot.runbot_build_config_step_restore')}),
-            (0, 0, {'sequence': 20, 'step_id': ref('build_config_step_odoo_send')})]"/>
+            (0, 0, {'sequence': 20, 'step_id': ref('build_config_step_odoo_send')}),
+            (0, 0, {'sequence': 30, 'step_id': ref('build_config_step_notify_nightly_ko')})]"/>
     </record>
 
     <record id="build_config_odoo_fetch" model="runbot.build.config">
@@ -72,6 +104,9 @@
         <field name="description">Fase A, 3 of 3: brings the upgraded database back from upgrade.odoo.com on its turn.</field>
         <field name="step_order_ids" eval="[(5, 0, 0),
             (0, 0, {'sequence': 10, 'step_id': ref('build_config_step_odoo_fetch')}),
-            (0, 0, {'sequence': 20, 'step_id': ref('build_config_step_normalize_dump')})]"/>
+            (0, 0, {'sequence': 20, 'step_id': ref('build_config_step_normalize_dump')}),
+            (0, 0, {'sequence': 30, 'step_id': ref('build_config_step_upload_dump_release')}),
+            (0, 0, {'sequence': 40, 'step_id': ref('build_config_step_notify_nightly_ko')}),
+            (0, 0, {'sequence': 50, 'step_id': ref('build_config_step_spawn_fase_b')})]"/>
     </record>
 </odoo>

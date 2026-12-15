@@ -216,3 +216,5 @@ class RunbotUpgradeRequest(models.Model):
             build._log(QUEUE_LOG, message, level="ERROR")
             if build.local_state == "pending":
                 build.local_state = "done"
+            # The send build never runs its notify-nightly-ko step.
+            build._notify_nightly_ko()

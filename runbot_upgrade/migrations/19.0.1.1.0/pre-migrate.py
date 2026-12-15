@@ -9,6 +9,9 @@ ADOPTED_STEPS = {
     "build_config_step_odoo_send": "send-db-to-upgrade",
     "build_config_step_odoo_fetch": "get-db-from-odoo",
     "build_config_step_normalize_dump": "normalize-upgraded-dump",
+    "build_config_step_spawn_fase_b": "spawn-fase-b",
+    "build_config_step_restore_migration": "restore-migration",
+    "build_config_step_notify_nightly_ko": "notify-nightly-ko",
 }
 
 
