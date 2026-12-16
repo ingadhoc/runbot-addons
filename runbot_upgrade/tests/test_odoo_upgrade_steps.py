@@ -10,7 +10,7 @@ from odoo import fields
 from odoo.tests import tagged
 
 from ..models.runbot_build import FASE_B_CONFIG, NIGHTLY_KO_WEBHOOK_PARAM, NIGHTLY_TRIGGER, NO_TURN
-from ..models.runbot_upgrade_request import ODOO_WAIT_LIMIT
+from ..models.runbot_upgrade_request import ODOO_TURN_LIMIT, ODOO_WAIT_LIMIT
 from .common import HOST, ODOO_HOST, ODOO_TOKEN, UpgradeQueueCase, odoo_response
 
 CONTRACT = "not-a-real-contract"
@@ -596,3 +596,24 @@ class TestFaseBSteps(OdooStepsCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][1]["json"]["phase"], "Fase A, envío")
         self.assertIn("min en la fila de upgrade.odoo.com", calls[0][1]["json"]["error"])
+
+    def test_notice_of_a_nightly_build_stuck_with_the_turn(self):
+        self.env["ir.config_parameter"].sudo().set_param(NIGHTLY_KO_WEBHOOK_PARAM, WEBHOOK)
+        request = self._queued(self._origin(params_id=self.nightly_params.id))
+        self.Request._cron_process_queue()
+        self.assertEqual(request.state, "sending")
+        send = request.send_build_id
+        send.host = HOST
+        request.send_date = fields.Datetime.subtract(fields.Datetime.now(), seconds=ODOO_TURN_LIMIT + 60)
+        calls = []
+
+        def post(url, **kwargs):
+            calls.append((url, kwargs))
+            return odoo_response({})
+
+        with patch("odoo.addons.runbot_upgrade.models.runbot_build.requests.post", side_effect=post):
+            self.Request._cron_process_queue()
+        self.assertEqual(request.state, "failed")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1]["json"]["phase"], "Fase A, envío")
+        self.assertIn("tuvo el turno más de", calls[0][1]["json"]["error"])
