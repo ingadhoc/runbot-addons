@@ -12,6 +12,8 @@ from .runbot_upgrade_request import ODOO_PROCESS_LIMIT, QUEUE_LOG
 API_TIMEOUT = 30
 # A call to upgrade.odoo.com that hangs would hold the turn of the whole queue until the step limit.
 CURL_TIMEOUTS = "--connect-timeout 30 --max-time 120"
+# The upgrade log can be long: cut only when no data arrives, like the client of upgrade.odoo.com.
+CURL_DOWNLOAD_TIMEOUTS = "--connect-timeout 30 --speed-limit 1 --speed-time 60"
 # The step runs inside the builder loop: no other build of the host moves while it uploads.
 UPLOAD_TIMEOUT = 120
 DUMP_RELEASE_REPO = "ingadhoc/odoo-upgrade"
@@ -425,7 +427,7 @@ if [ "$STATUS" != "done" ]; then
   # transfer/start answers 500 for a request that is not done: only the log can be brought back.
   echo "Bajando el log del upgrade desde https://$HOST_URI/upgrade/request/logs ..."
   set +e
-  curl -sS {CURL_TIMEOUTS} -L -w 'HTTP_STATUS:%{{http_code}}\\n' -H 'Range: bytes=0-' \\
+  curl -sS {CURL_DOWNLOAD_TIMEOUTS} -L -w 'HTTP_STATUS:%{{http_code}}\\n' -H 'Range: bytes=0-' \\
     "https://$HOST_URI/upgrade/request/logs?token=$UPGRADE_TOKEN" \\
     -o {download_dir}/upgrade.log
   CURL_RC=$?

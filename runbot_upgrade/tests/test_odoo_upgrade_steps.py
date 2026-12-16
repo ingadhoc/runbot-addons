@@ -233,7 +233,9 @@ class TestOdooUpgradeSteps(OdooStepsCase):
         script = params["cmd"].cmd[0]
         self.assertIn('"https://$UPGRADE_HOST/upgrade/request/status"', script)
         self.assertNotIn("sleep", script, "one question per build: the cron did the waiting")
-        self.assertEqual(script.count("curl -sS --connect-timeout 30 --max-time 120 "), script.count("curl -sS "))
+        timed = script.count("curl -sS --connect-timeout 30 --max-time 120 ")
+        log_download = script.count("curl -sS --connect-timeout 30 --speed-limit 1 --speed-time 60 ")
+        self.assertEqual((timed + log_download, log_download), (script.count("curl -sS "), 1))
         self.assertNotIn(ODOO_TOKEN, script)
         self.assertEqual(params["env_variables"], [f"UPGRADE_TOKEN={ODOO_TOKEN}", f"UPGRADE_HOST={ODOO_HOST}"])
         self._write(fetch, "status_response.json", {"result": {"status": "done"}})
