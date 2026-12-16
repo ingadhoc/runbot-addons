@@ -149,6 +149,8 @@ class RunbotUpgradeRequest(models.Model):
                     )
                     request.write({"state": "failed", "end_date": now, "reason": reason})
                     waiting._log(QUEUE_LOG, reason, level="ERROR")
+                    # Before the kill: a killed build is not ko, and it never runs its notify-nightly-ko step.
+                    waiting._notify_nightly_ko()
                     waiting._ask_kill(message=reason)
 
     def _check_odoo_status(self):
