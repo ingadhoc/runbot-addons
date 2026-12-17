@@ -50,7 +50,7 @@ class RunbotBuild(models.Model):
     _inherit = "runbot.build"
 
     def _upload_dump_to_release(self):
-        """Upload logs/<dest>-upgraded.zip of a green Fase A to the GitHub release base-<target version> of
+        """Upload logs/<dest>-upgraded.zip of a green fetch build to the GitHub release base-<target version> of
         DUMP_RELEASE_REPO, creating the release if needed, and delete the dumps of earlier builds.
 
         Called by the upload-dump-release step. It never raises and logs at INFO level:
@@ -66,7 +66,7 @@ class RunbotBuild(models.Model):
             return False
         version = self.params_id.version_id.name
         try:
-            # The Fase A runs on the source version, as in spawn-fase-b.
+            # The fetch build runs on the source version, as in spawn-fase-b.
             tag = f"base-{int(float(version)) + 1}.0"
         except ValueError:
             self._log(func, f"Nothing uploaded: version {version} has no next version")
@@ -618,8 +618,8 @@ echo "normalized zip ready: {zip_path}"
     def _spawn_fase_b(self):
         """spawn-fase-b step, the last of the fetch build: create the Fase B on the zip just made, with
         dump_build_id = this build. In a PR, a child of the fetch build with the stack of the orchestrator, the
-        parent of the Fase A. In the nightly, an orphan child on the target version with the head of each branch:
-        any failure there is only logged, because the Fase A must stay green, it is the canonical base."""
+        parent of the origin build. In the nightly, an orphan child on the target version with the head of each
+        branch: any failure there is only logged, because the fetch build must stay green, it is the canonical base."""
         self.ensure_one()
         func = "spawn-fase-b"
         fase_b_config = self.env["runbot.build.config"].search([("name", "=", FASE_B_CONFIG)], limit=1)
@@ -730,9 +730,9 @@ echo "normalized zip ready: {zip_path}"
             self._log(func, f"Nightly: no se pudo crear la Fase B: {e!r}")
 
     def _restore_migration_docker_params(self, log_path):
-        """docker_params of the restore-migration step, the first of the Fase B: restore the zip of the Fase A of the
-        same chain (config_data dump_build_id) or the canonical base, the newest green build of the source version
-        that normalized its dump, first of the nightly and else of any Fase A."""
+        """docker_params of the restore-migration step, the first of the Fase B: restore the zip of the fetch build of
+        the same chain (config_data dump_build_id) or the canonical base, the newest green fetch build of the source
+        version, first of the nightly and else of any chain."""
         self.ensure_one()
         func = "restore-dynamic"
         if self.local_result == "ko":
@@ -753,7 +753,7 @@ echo "normalized zip ready: {zip_path}"
             else:
                 target_major = int(float(target_name))
             source_name = "%d.0" % (target_major - 1)
-            # Only a build that normalized its dump has the zip: never the Fase A that queued it nor its send build.
+            # Only a build that normalized its dump has the zip: never the origin build nor the send build.
             green = [
                 ("params_id.version_id.name", "=", source_name),
                 ("local_state", "=", "done"),
