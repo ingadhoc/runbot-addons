@@ -476,9 +476,9 @@ class TestFaseBSteps(OdooStepsCase):
 
     def test_canonical_base_is_the_newest_build_that_normalized_its_dump(self):
         source = self.nightly_params.copy({"version_id": self.Version._get("19.0").id})
-        old_fase_a = self._green(source)
+        old_fetch = self._green(source)
         fetch = self._green(source, job_end=fields.Datetime.subtract(fields.Datetime.now(), days=10))
-        # The Fase A and the send build of the chain, and the next Fase A, have no zip.
+        # The origin and send builds of the chain have no zip.
         self._green(source, normalized=False)
         self._green(source, normalized=False)
         fase_b = self._root(params_id=self.base_params.copy({"version_id": self.Version._get("20.0").id}).id)
@@ -488,10 +488,10 @@ class TestFaseBSteps(OdooStepsCase):
         )
         self.assertIn(f"último build verde de {NIGHTLY_TRIGGER} en 19.0", self._messages(fase_b)[0])
         self.assertEqual(fetch.gc_delay, 10 + 30)
-        self.assertNotEqual(old_fase_a, fetch)
+        self.assertNotEqual(old_fetch, fetch)
         self.assertEqual(fase_b.database_ids.mapped("name"), [f"{fase_b.dest}-upgrading"])
 
-    def test_canonical_base_falls_back_to_any_fase_a(self):
+    def test_canonical_base_falls_back_to_any_chain(self):
         pr_fetch = self._green(self.base_params.copy({"version_id": self.Version._get("19.0").id}))
         fase_b = self._root(params_id=self.base_params.copy({"version_id": self.Version._get("20.0").id}).id)
         params = fase_b._restore_migration_docker_params("restore.txt")
@@ -583,7 +583,7 @@ class TestFaseBSteps(OdooStepsCase):
         self._queue(self._root())
         self.Request._cron_process_queue()
         late = self._queued(self._origin(params_id=self.nightly_params.id))
-        late.send_build_id.local_state = "pending"
+        late.send_build_id.local_state = "waiting"
         self.env.cr.execute(
             "UPDATE runbot_upgrade_request SET create_date = %s WHERE id = %s",
             [fields.Datetime.subtract(fields.Datetime.now(), seconds=ODOO_WAIT_LIMIT + 60), late.id],
@@ -608,7 +608,7 @@ class TestFaseBSteps(OdooStepsCase):
         self.Request._cron_process_queue()
         self.assertEqual(request.state, "sending")
         send = request.send_build_id
-        send.host = HOST
+        send.write({"host": HOST, "local_state": "testing"})
         request.send_date = fields.Datetime.subtract(fields.Datetime.now(), seconds=ODOO_TURN_LIMIT + 60)
         calls = []
 

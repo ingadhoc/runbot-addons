@@ -43,9 +43,9 @@ class TestUploadDumpToRelease(RunbotCase):
                 "project_id": self.project.id,
             }
         )
-        # A Fase A of 19.0 uploads to the release of its target version, base-20.0.
+        # A fetch build of 19.0 uploads to the release of its target version, base-20.0.
         params = self.base_params.copy({"version_id": self.Version._get("19.0"), "trigger_id": nightly.id})
-        # The fetch build of the nightly chain: a child of the Fase A started by the nightly trigger.
+        # The fetch build of the nightly chain: below the build that the nightly trigger starts.
         self.build = self.Build.create({"params_id": params.id})._add_child({})
         self.build.local_result = "ok"
         self.zip_path = self.build._path("logs", f"{self.build.dest}-upgraded.zip")
