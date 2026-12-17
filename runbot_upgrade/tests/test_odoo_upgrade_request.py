@@ -41,20 +41,23 @@ class TestOdooUpgradeRequest(UpgradeQueueCase):
 
     def test_builds_wait_for_their_turn_without_a_host(self):
         request = self._queue(self._root())
-        send = request.send_build_id
-        to_assign, waiting = self._to_assign()
-        self.assertEqual((send.local_state, send.host), ("pending", False))
-        self.assertNotIn(send, to_assign)
-        self.assertIn(send, waiting)
-        request.state = "sending"
-        self.assertIn(send, self._to_assign()[0])
-        send.local_state = "testing"
+        origin, send = request.origin_build_id, request.send_build_id
+        origin.local_state = "done"
+        self.assertEqual((send.local_state, send.host), ("waiting", False))
+        self.assertNotIn(send, self._to_assign())
+        self.assertEqual(origin.global_state, "waiting", "the chain has not ended")
+        self.Request._cron_process_queue()
+        self.assertEqual((send.local_state, send.global_state), ("pending", "pending"))
+        self.assertIn(send, self._to_assign())
+        send.local_state = "done"
         fetch = self._to_processing(request)
-        to_assign, waiting = self._to_assign()
-        self.assertNotIn(fetch, to_assign)
-        self.assertIn(fetch, waiting)
-        request.state = "fetching"
-        self.assertIn(fetch, self._to_assign()[0])
+        self.assertEqual((fetch.local_state, fetch.host), ("waiting", False))
+        self.assertNotIn(fetch, self._to_assign())
+        self.assertEqual(send.global_state, "waiting", "the chain has not ended")
+        with self._odoo_answers({"result": {"status": "done"}}):
+            self.Request._cron_process_queue()
+        self.assertEqual(fetch.local_state, "pending")
+        self.assertIn(fetch, self._to_assign())
 
     def test_cron_asks_upgrade_odoo_com_once_per_run(self):
         request = self._queue(self._root())
@@ -66,9 +69,8 @@ class TestOdooUpgradeRequest(UpgradeQueueCase):
         self.assertEqual(url, f"https://{ODOO_HOST}/upgrade/request/status")
         self.assertEqual(kwargs["json"]["params"], {"token": ODOO_TOKEN})
         self.assertTrue(kwargs["timeout"])
-        self.assertEqual((request.state, request.odoo_status, fetch.local_state), ("processing", "progress", "pending"))
+        self.assertEqual((request.state, request.odoo_status, fetch.local_state), ("processing", "progress", "waiting"))
         self.assertTrue(request.last_check)
-        self.assertIn(fetch, self._to_assign()[1])
 
     def test_cron_lets_the_fetch_build_go_when_the_request_ends(self):
         for status in ("done", "failed"):
@@ -82,7 +84,7 @@ class TestOdooUpgradeRequest(UpgradeQueueCase):
                 self.assertIn(
                     f"Turno de bajada: upgrade.odoo.com terminó el pedido 4242: {status}", self._messages(fetch)
                 )
-                self.assertIn(fetch, self._to_assign()[0])
+                self.assertEqual(fetch.local_state, "pending")
                 request.state = "done"
 
     def test_cron_lets_the_fetch_build_go_after_the_process_limit(self):
@@ -90,7 +92,7 @@ class TestOdooUpgradeRequest(UpgradeQueueCase):
         fetch = self._to_processing(request, minutes_ago=ODOO_PROCESS_LIMIT // 60 + 1)
         with self._odoo_answers({"result": {"status": "progress"}}):
             self.Request._cron_process_queue()
-        self.assertEqual(request.state, "fetching")
+        self.assertEqual((request.state, fetch.local_state), ("fetching", "pending"))
         self.assertTrue(any(f"pasó los {ODOO_PROCESS_LIMIT // 60} min" in m for m in self._messages(fetch)))
 
     def test_network_error_is_kept_and_asked_again(self):
@@ -101,7 +103,7 @@ class TestOdooUpgradeRequest(UpgradeQueueCase):
         self.assertEqual(request.state, "processing")
         self.assertIn("No se pudo consultar a upgrade.odoo.com", request.reason)
         self.assertNotIn(ODOO_TOKEN, request.reason)
-        self.assertIn(fetch, self._to_assign()[1])
+        self.assertEqual(fetch.local_state, "waiting")
         with self._odoo_answers({"result": {"status": "done"}}):
             self.Request._cron_process_queue()
         self.assertEqual(request.state, "fetching")
@@ -174,7 +176,7 @@ class TestOdooUpgradeRequest(UpgradeQueueCase):
         self.assertEqual((holder.state, dead.state), ("failed", "failed"))
         self.assertIn(str(dead.send_build_id.id), dead.reason)
 
-    def test_rebuild_of_the_fase_a_cancels_its_request(self):
+    def test_rebuild_of_the_origin_build_cancels_its_request(self):
         orchestrator = self._root()
         origin = orchestrator._add_child({})
         request = self._queue(origin)
@@ -194,3 +196,46 @@ class TestOdooUpgradeRequest(UpgradeQueueCase):
             self.Request._cron_process_queue()
         self.assertEqual(request.state, "cancelled")
         self.assertEqual((fetch.local_state, fetch.local_result), ("done", "skipped"))
+
+    def test_kill_above_a_held_build_cancels_its_request(self):
+        for killed in ("orchestrator", "origin", "send", "fetch"):
+            with self.subTest(killed=killed):
+                orchestrator = self._root()
+                origin = orchestrator._add_child({})
+                request, after = self._queue(origin), self._queue(self._root())
+                held = request.send_build_id
+                if killed == "fetch":
+                    held = self._to_processing(request)
+                    request.send_build_id.local_state = "done"
+                (orchestrator | origin).write({"local_state": "done"})
+                build = {"orchestrator": orchestrator, "origin": origin}.get(killed, held)
+                build._ask_kill()
+                self.assertEqual(held.local_state, "waiting", "runbot leaves it")
+                with self._odoo_answers():
+                    self.Request._cron_process_queue()
+                self.assertEqual((request.state, after.state), ("cancelled", "sending"))
+                self.assertEqual((held.local_state, held.local_result), ("done", "killed"))
+                after.write({"state": "done", "end_date": fields.Datetime.now()})
+
+    def test_kill_while_the_cron_gives_the_turn_is_not_lost(self):
+        request = self._queue(self._root())
+        origin, send = request.origin_build_id, request.send_build_id
+        origin.local_state = "done"
+        origin._ask_kill()
+        request._give_turn()
+        self.assertEqual((request.state, send.local_state), ("sending", "pending"))
+        self.Request._cron_process_queue()
+        self.assertEqual((request.state, send.local_state, send.local_result), ("cancelled", "done", "killed"))
+
+    def test_rebuild_below_a_killed_build_takes_its_turn(self):
+        orchestrator = self._root()
+        orchestrator.local_state = "done"
+        orchestrator._ask_kill()
+        self.env.flush_all()
+        self.env.cr.execute(
+            "UPDATE ir_logging SET create_date = create_date - interval '1 minute' WHERE build_id = %s",
+            [orchestrator.id],
+        )
+        request = self._queue(orchestrator._add_child({}))
+        self.Request._cron_process_queue()
+        self.assertEqual((request.state, request.send_build_id.local_state), ("sending", "pending"))

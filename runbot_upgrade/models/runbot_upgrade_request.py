@@ -14,15 +14,19 @@ ODOO_PENDING_STATUSES = ("pending", "progress")
 # The request holds the turn in these states: its database is on its way to upgrade.odoo.com, there or back.
 ACTIVE_STATES = ("sending", "processing", "fetching")
 QUEUE_STATES = ("queued", *ACTIVE_STATES)
+# A held build waits for its turn and takes no slot: runbot assigns only pending builds, and the parent of a waiting
+# build has not ended. The host is explicit because a child copies the host of a parent that keeps it.
+HELD_BUILD = {"host": False, "keep_host": False, "local_state": "waiting", "global_state": "waiting"}
 QUEUE_LOG = "queue-odoo-upgrade"
 QUEUE_CRON = "runbot_upgrade.ir_cron_process_odoo_queue"
 
 
 class RunbotUpgradeRequest(models.Model):
-    """A Fase A's turn at upgrade.odoo.com, which runs one request at a time: a new one archives the one in progress.
+    """A turn at upgrade.odoo.com, which runs one request at a time: a new one archives the one in progress.
 
-    The requests take the turn by order of arrival (``id``). The builds that send the database (A2) and bring it
-    back (A3) are created ahead of their turn and the leader leaves them unassigned until the queue lets them go.
+    The requests take the turn by order of arrival (``id``). The origin build prepares the database, the send build
+    sends it and the fetch build brings it back. The last two are created ahead of their turn and held (HELD_BUILD)
+    until the cron makes them pending.
     """
 
     _name = "runbot.upgrade.request"
@@ -73,7 +77,7 @@ class RunbotUpgradeRequest(models.Model):
 
     @api.model
     def _enqueue(self, origin):
-        """Put the Fase A ``origin`` in the queue, or cut it on arrival if the requests ahead would not finish
+        """Put the build ``origin`` in the queue, or cut it on arrival if the requests ahead would not finish
         in ODOO_WAIT_LIMIT. Return the new request, queued or cancelled."""
         ahead = self._get_queue()
         names = ", ".join(str(build_id) for build_id in ahead.origin_build_id.ids)
@@ -101,14 +105,6 @@ class RunbotUpgradeRequest(models.Model):
         return request
 
     @api.model
-    def _get_held_builds(self):
-        """Builds that wait for their turn: the send build of a queued request and the fetch build of a request
-        at upgrade.odoo.com."""
-        held = self.search([("state", "in", ("queued", "processing"))])
-        queued = held.filtered(lambda r: r.state == "queued")
-        return queued.send_build_id | (held - queued).fetch_build_id
-
-    @api.model
     def _cron_process_queue(self):
         self._get_queue()._close_dropped_chains()
         for request in self.search([("state", "=", "processing")]):
@@ -118,8 +114,9 @@ class RunbotUpgradeRequest(models.Model):
         self._cancel_late_requests()
 
     def _close_dropped_chains(self):
-        """Take out of the queue the requests whose chain nobody waits for: a Rebuild of the Fase A or of a build
-        above it, a build that ended before the request moved on, or one that held the turn past ODOO_TURN_LIMIT."""
+        """Take out of the queue the requests whose chain nobody waits for: a Rebuild of the origin build or of a
+        build above it, a Kill of any build of the chain, a build that ended before the request moved on, or one that
+        held the turn past ODOO_TURN_LIMIT."""
         now = fields.Datetime.now()
         for request in self:
             if request.state in ("processing", "fetching"):
@@ -128,10 +125,9 @@ class RunbotUpgradeRequest(models.Model):
                 waiting = request.send_build_id
             chain = request.origin_build_id.ancestors
             if any(chain.mapped("orphan_result")) or not chain[:1].slot_ids:
-                held = waiting if request.state in ("queued", "processing") else self.env["runbot.build"]
                 request.write({"state": "cancelled", "end_date": now, "reason": "La Fase A se relanzó"})
-                for build in held.filtered(lambda b: b.local_state == "pending"):
-                    build._skip()
+                if waiting.local_state == "waiting":
+                    waiting._skip()
             elif not waiting or waiting.local_state == "done":
                 request.write(
                     {
@@ -140,6 +136,14 @@ class RunbotUpgradeRequest(models.Model):
                         "reason": f"El build {waiting.id} terminó sin que el pedido avanzara ({request.state})",
                     }
                 )
+            elif request._is_killed(waiting):
+                reason = "Se mató el build desde runbot"
+                request.write({"state": "cancelled", "end_date": now, "reason": reason})
+                if waiting.local_state == "waiting":
+                    waiting.write({"local_state": "done", "local_result": "killed"})
+                else:
+                    # The kill came while the cron gave the turn: runbot still saw a held build.
+                    waiting._ask_kill(message=reason)
             elif request.state in ("sending", "fetching"):
                 since = request.send_date if request.state == "sending" else request.fetch_date
                 if since and (now - since).total_seconds() > ODOO_TURN_LIMIT:
@@ -152,6 +156,24 @@ class RunbotUpgradeRequest(models.Model):
                     # Before the kill: a killed build is not ko, and it never runs its notify-nightly-ko step.
                     waiting._notify_nightly_ko()
                     waiting._ask_kill(message=reason)
+
+    def _is_killed(self, build):
+        """Whether someone killed ``build`` or one above it. Runbot kills only pending, testing and running
+        builds: for a held one, all it leaves is the log entry. A kill older than the origin build does not count: the
+        origin build was rebuilt later, below a killed build."""
+        self.ensure_one()
+        return bool(
+            self.env["ir.logging"]
+            .sudo()
+            .search_count(
+                [
+                    ("build_id", "in", build.ancestors.ids),
+                    ("func", "=", "_ask_kill"),
+                    ("create_date", ">=", self.origin_build_id.create_date),
+                ],
+                limit=1,
+            )
+        )
 
     def _check_odoo_status(self):
         """Ask upgrade.odoo.com once how the request goes, and let the fetch build go when the request ended or
@@ -183,6 +205,7 @@ class RunbotUpgradeRequest(models.Model):
             else:
                 message = f"el pedido {self.odoo_request_id} pasó los {ODOO_PROCESS_LIMIT // 60} min ({status or 'sin respuesta'})"
             self.fetch_build_id._log(QUEUE_LOG, f"Turno de bajada: {message}")
+            self.fetch_build_id.local_state = "pending"
         self.write(values)
 
     def _end(self, state, reason):
@@ -198,6 +221,7 @@ class RunbotUpgradeRequest(models.Model):
             request.send_build_id._log(
                 QUEUE_LOG, f"Turno de envío a upgrade.odoo.com después de {waited} min en la fila"
             )
+            request.send_build_id.local_state = "pending"
 
     @api.model
     def _cancel_late_requests(self):
@@ -216,7 +240,7 @@ class RunbotUpgradeRequest(models.Model):
             request.write({"state": "cancelled", "end_date": now, "reason": message})
             build = request.send_build_id
             build._log(QUEUE_LOG, message, level="ERROR")
-            if build.local_state == "pending":
+            if build.local_state == "waiting":
                 build.local_state = "done"
             # The send build never runs its notify-nightly-ko step.
             build._notify_nightly_ko()
