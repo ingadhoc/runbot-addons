@@ -12,9 +12,9 @@
         <field name="python_code">build._upload_dump_to_release()</field>
     </record>
 
-    <!-- The Fase A in three builds: the Fase A (config "Upgarde db") queues its
-         request to upgrade.odoo.com, the send build sends the database on its
-         turn and the fetch build brings it back. -->
+    <!-- Three builds: the origin build (config "Upgarde db") queues its request
+         to upgrade.odoo.com, the send build sends the database on its turn and
+         the fetch build brings it back. -->
     <record id="build_config_step_odoo_queue" model="runbot.build.config.step">
         <field name="name">queue-odoo-upgrade</field>
         <field name="job_type">python</field>
@@ -92,7 +92,7 @@
 
     <record id="build_config_odoo_send" model="runbot.build.config">
         <field name="name">Upgrade db: send to Odoo</field>
-        <field name="description">Fase A, 2 of 3: restores the database of the Fase A and sends it to upgrade.odoo.com on its turn.</field>
+        <field name="description">Send build: restores the database of the origin build and sends it to upgrade.odoo.com on its turn.</field>
         <field name="step_order_ids" eval="[(5, 0, 0),
             (0, 0, {'sequence': 10, 'step_id': ref('runbot.runbot_build_config_step_restore')}),
             (0, 0, {'sequence': 20, 'step_id': ref('build_config_step_odoo_send')}),
@@ -101,7 +101,7 @@
 
     <record id="build_config_odoo_fetch" model="runbot.build.config">
         <field name="name">Upgrade db: fetch from Odoo</field>
-        <field name="description">Fase A, 3 of 3: brings the upgraded database back from upgrade.odoo.com on its turn.</field>
+        <field name="description">Fetch build: brings the upgraded database back from upgrade.odoo.com on its turn.</field>
         <field name="step_order_ids" eval="[(5, 0, 0),
             (0, 0, {'sequence': 10, 'step_id': ref('build_config_step_odoo_fetch')}),
             (0, 0, {'sequence': 20, 'step_id': ref('build_config_step_normalize_dump')}),

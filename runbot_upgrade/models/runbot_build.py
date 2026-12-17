@@ -7,7 +7,7 @@ from odoo import fields, models
 from odoo.addons.runbot.common import DEFAULT_MAX_FILE_SIZE, make_github_session
 from odoo.addons.runbot.container import Command
 
-from .runbot_upgrade_request import ODOO_PROCESS_LIMIT, QUEUE_LOG
+from .runbot_upgrade_request import HELD_BUILD, ODOO_PROCESS_LIMIT, QUEUE_LOG
 
 API_TIMEOUT = 30
 # A call to upgrade.odoo.com that hangs would hold the turn of the whole queue until the step limit.
@@ -136,7 +136,7 @@ class RunbotBuild(models.Model):
             self._log(func, message.replace(remote.token, "***"))
         return True
 
-    # --- queue to upgrade.odoo.com: the Fase A in three builds -------------
+    # --- queue to upgrade.odoo.com: origin, send and fetch builds ----------
 
     def _odoo_read(self, path):
         """Content of the file at the absolute ``path``, or '' if it does not exist. A big file is read from its end."""
@@ -173,7 +173,7 @@ class RunbotBuild(models.Model):
         return public_key
 
     def _odoo_queue_docker_params(self, log_path):
-        """docker_params of the queue-odoo-upgrade step, in the Fase A: publish the database that goes to
+        """docker_params of the queue-odoo-upgrade step, in the origin build: publish the database that goes to
         upgrade.odoo.com as a runbot zip, logs/<dest>-origin.zip, which the send build restores."""
         self.ensure_one()
         if self.local_result == "ko":
@@ -196,8 +196,8 @@ echo "origin zip ready: {self.dest}-origin.zip"
         return self._odoo_docker_params(script, log_path)
 
     def _odoo_queue_results(self, log_path):
-        """return_value of the queue-odoo-upgrade step: queue the Fase A and create its send build, held until the
-        queue gives it the turn."""
+        """return_value of the queue-odoo-upgrade step: queue the origin build and create its send build, held until
+        the queue gives it the turn."""
         self.ensure_one()
         if self.local_result == "ko":
             return {}
@@ -208,13 +208,11 @@ echo "origin zip ready: {self.dest}-origin.zip"
         request = self.env["runbot.upgrade.request"].sudo()._enqueue(self)
         if request.state != "queued":
             return {"local_result": "ko"}
-        # Explicit host and keep_host: a child copies the host of a parent that keeps it, and skips the leader.
         request.send_build_id = self._add_child(
             {
                 "config_id": self.env.ref(SEND_CONFIG).id,
                 "config_data": {**self.params_id.config_data, "dump_url": f"{self._http_log_url()}{zip_name}"},
-                "host": False,
-                "keep_host": False,
+                **HELD_BUILD,
             },
             description=f"Fase A, envío a upgrade.odoo.com de la base del build {self.id}",
             reference_parent=False,
@@ -339,7 +337,7 @@ echo "upgrade request $REQUEST_ID submitted ok"
         )
         self._log(SEND_LOG, "Request %s enviado a upgrade.odoo.com" % request_id)
         request.fetch_build_id = self._add_child(
-            {"config_id": self.env.ref(FETCH_CONFIG).id, "host": False, "keep_host": False},
+            {"config_id": self.env.ref(FETCH_CONFIG).id, **HELD_BUILD},
             description=f"Fase A, bajada de upgrade.odoo.com del request {request_id}",
             reference_parent=False,
         )

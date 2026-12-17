@@ -43,19 +43,22 @@ class OdooStepsCase(UpgradeQueueCase):
         self.env["runbot.database"].create({"name": f"{origin.dest}-all", "build_id": origin.id})
         return origin
 
-    def _queued(self, origin=None):
-        """A Fase A that ran its queue step: the request and its held send build."""
-        origin = origin or self._origin()
+    def _run_queue_step(self, origin):
+        """The request of an origin build that ran its queue step, with the send build held."""
         self._write(origin, f"logs/{origin.dest}-origin.zip")
         self.assertEqual(origin._odoo_queue_results("queue.txt"), {})
-        request = self.Request.search([("origin_build_id", "=", origin.id)])
+        return self.Request.search([("origin_build_id", "=", origin.id)])
+
+    def _queued(self, origin=None):
+        """A queued request whose send build already runs."""
+        request = self._run_queue_step(origin or self._origin())
         send = request.send_build_id
         send.local_state = "testing"
         # What the restore step leaves.
         self.env["runbot.database"].create({"name": f"{send.dest}-all", "build_id": send.id})
         return request
 
-    def _sent(self):
+    def _run_send_step(self):
         """A request sent by its send build, with the fetch build held."""
         request = self._queued()
         request.state = "sending"
@@ -67,6 +70,11 @@ class OdooStepsCase(UpgradeQueueCase):
         )
         self._write(send, "process_response.json", {"result": {}})
         self.assertEqual(send._odoo_send_results("send.txt"), {})
+        return request
+
+    def _sent(self):
+        """A sent request whose fetch build already runs."""
+        request = self._run_send_step()
         request.fetch_build_id.local_state = "testing"
         return request
 
@@ -92,9 +100,9 @@ class TestOdooUpgradeSteps(OdooStepsCase):
 
     def test_queue_step_creates_the_send_build_held_without_a_host(self):
         origin = self._origin(keep_host=True)
-        request = self._queued(origin)
+        request = self._run_queue_step(origin)
         send = request.send_build_id
-        self.assertEqual(request.state, "queued")
+        self.assertEqual((request.state, send.local_state), ("queued", "waiting"))
         self.assertEqual((send.parent_id, send.config_id, send.orphan_result), (origin, self.send_config, False))
         self.assertEqual((send.host, send.keep_host), (False, False), "a parent that keeps its host does not hand it")
         self.assertEqual(
@@ -102,10 +110,7 @@ class TestOdooUpgradeSteps(OdooStepsCase):
             f"https://{HOST}/runbot/static/build/{origin.dest}/logs/{origin.dest}-origin.zip",
         )
         self.assertFalse(send.params_id.reference_build_id)
-        send.local_state = "pending"
-        to_assign, waiting = self._to_assign()
-        self.assertNotIn(send, to_assign)
-        self.assertIn(send, waiting)
+        self.assertNotIn(send, self._to_assign())
 
     def test_queue_step_without_the_zip_asks_for_no_turn(self):
         origin = self._origin()
@@ -137,27 +142,27 @@ class TestOdooUpgradeSteps(OdooStepsCase):
         self.assertEqual(params["env_variables"], [f"UPGRADE_CONTRACT={CONTRACT}"])
         self.assertTrue(params["network_enabled"])
 
-    def test_migration_drops_from_the_fase_a_the_steps_it_could_not_adopt(self):
+    def test_migration_drops_from_the_origin_build_the_steps_it_could_not_adopt(self):
         from odoo.modules.module import load_script
         from odoo.tools.misc import file_path
 
         old_send = self.Step.create({"name": "send-db-to-upgrade", "job_type": "python"})
-        fase_a = self.Config.search([("name", "=", "Upgarde db")], limit=1) or self.Config.create(
+        config = self.Config.search([("name", "=", "Upgarde db")], limit=1) or self.Config.create(
             {"name": "Upgarde db"}
         )
         self.env["runbot.build.config.step.order"].create(
-            {"config_id": fase_a.id, "step_id": old_send.id, "sequence": 28}
+            {"config_id": config.id, "step_id": old_send.id, "sequence": 28}
         )
         script = load_script(
             file_path("runbot_upgrade/migrations/19.0.1.1.0/post-migrate.py"), "runbot_upgrade_test_post_migrate"
         )
         script.migrate(self.env.cr, "19.0.1.0.0")
-        steps = fase_a.step_order_ids.step_id
+        steps = config.step_order_ids.step_id
         self.assertNotIn("send-db-to-upgrade", steps.mapped("name"))
         self.assertIn(self.env.ref("runbot_upgrade.build_config_step_odoo_queue"), steps)
 
     def test_sent_request_waits_with_the_fetch_build_held(self):
-        request = self._sent()
+        request = self._run_send_step()
         send, fetch = request.send_build_id, request.fetch_build_id
         self.assertEqual(
             (request.state, request.odoo_request_id, request.odoo_host, request.odoo_token),
@@ -169,8 +174,8 @@ class TestOdooUpgradeSteps(OdooStepsCase):
         self.assertEqual(
             (fetch.parent_id, fetch.config_id, fetch.host, fetch.orphan_result), (send, self.fetch_config, False, False)
         )
-        fetch.local_state = "pending"
-        self.assertIn(fetch, self._to_assign()[1])
+        self.assertEqual(fetch.local_state, "waiting")
+        self.assertNotIn(fetch, self._to_assign())
 
     def test_send_step_reports_the_error_of_odoo_and_frees_the_turn(self):
         cases = [
