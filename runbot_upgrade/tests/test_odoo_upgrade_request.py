@@ -227,6 +227,19 @@ class TestOdooUpgradeRequest(UpgradeQueueCase):
         self.Request._cron_process_queue()
         self.assertEqual((request.state, send.local_state, send.local_result), ("cancelled", "done", "killed"))
 
+    def test_admin_cannot_delete_a_request(self):
+        """Without its request, a held build would wait forever."""
+        admin = self.env["res.users"].create(
+            {
+                "name": "Runbot admin",
+                "login": "upgrade_queue_admin",
+                "group_ids": [(4, self.env.ref("runbot.group_runbot_admin").id)],
+            }
+        )
+        request = self._queue(self._root()).with_user(admin)
+        self.assertTrue(request.has_access("write"))
+        self.assertFalse(request.has_access("unlink"))
+
     def test_rebuild_below_a_killed_build_takes_its_turn(self):
         orchestrator = self._root()
         orchestrator.local_state = "done"
