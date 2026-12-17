@@ -1,7 +1,7 @@
 from odoo import SUPERUSER_ID, api
 
 FASE_A_CONFIG = "Upgarde db"
-# Steps that leave the Fase A: they go to the send and fetch builds, or have no use any more.
+# Steps that leave the origin build: they go to the send and fetch builds, or have no use any more.
 DROPPED_STEPS = [
     "runbot_upgrade.build_config_step_odoo_send",
     "runbot_upgrade.build_config_step_odoo_fetch",
@@ -22,7 +22,7 @@ def migrate(cr, version):
     dropped = env["runbot.build.config.step"].search([("name", "in", DROPPED_STEP_NAMES)])
     for xmlid in DROPPED_STEPS:
         dropped |= env.ref(xmlid)
-    # A step that the pre-migrate could not adopt keeps its name: the Fase A would send twice.
+    # A step that the pre-migrate could not adopt keeps its name: the origin build would send too.
     dropped |= (
         env["runbot.build.config.step"].with_context(active_test=False).search([("name", "in", dropped.mapped("name"))])
     )
