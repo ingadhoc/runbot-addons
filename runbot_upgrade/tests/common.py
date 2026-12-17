@@ -6,6 +6,8 @@ import requests
 from odoo import fields
 from odoo.addons.runbot.tests.common import RunbotCase
 
+from ..models.runbot_upgrade_request import HELD_BUILD
+
 HOST = "host.runbot.com"
 ODOO_HOST = "upgrade-42.odoo.com"
 ODOO_TOKEN = "not-a-real-odoo-token"
@@ -27,7 +29,7 @@ class UpgradeQueueCase(RunbotCase):
             self.env["runbot.host"].create({"name": HOST})
 
     def _root(self, **values):
-        """A build started by a batch, like the nightly Fase A or a PR's orchestrator."""
+        """A build started by a batch, like the origin build of the nightly or a PR's orchestrator."""
         build = self.Build.create({"params_id": self.base_params.id, "host": HOST, "local_state": "testing", **values})
         self.env["runbot.batch.slot"].create(
             {
@@ -41,10 +43,10 @@ class UpgradeQueueCase(RunbotCase):
         return build
 
     def _held_child(self, build):
-        return build._add_child({"host": False, "keep_host": False})
+        return build._add_child(dict(HELD_BUILD))
 
     def _queue(self, origin):
-        """Queue the Fase A ``origin`` with its send build."""
+        """Queue the build ``origin`` with its send build."""
         request = self.Request._enqueue(origin)
         if request.state == "queued":
             request.send_build_id = self._held_child(origin)
@@ -65,8 +67,8 @@ class UpgradeQueueCase(RunbotCase):
         return request.fetch_build_id
 
     def _to_assign(self):
-        priority_builds, normal_builds, scheduled_builds, waiting_builds = self.Runbot._get_build_to_assign()
-        return priority_builds | normal_builds | scheduled_builds, waiting_builds
+        priority_builds, normal_builds, scheduled_builds, _waiting_builds = self.Runbot._get_build_to_assign()
+        return priority_builds | normal_builds | scheduled_builds
 
     @contextmanager
     def _odoo_answers(self, *answers):
