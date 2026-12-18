@@ -9,8 +9,8 @@ import requests
 from odoo import fields
 from odoo.tests import tagged
 
-from ..models.runbot_build import FASE_B_CONFIG, NIGHTLY_KO_WEBHOOK_PARAM, NIGHTLY_TRIGGER, NO_TURN, REQUEST_KEY
-from ..models.runbot_upgrade_request import HELD_BUILD, ODOO_TURN_LIMIT, ODOO_WAIT_LIMIT
+from ..models.runbot_build import FASE_B_CONFIG, NIGHTLY_KO_WEBHOOK_PARAM, NIGHTLY_TRIGGER, NO_TURN
+from ..models.runbot_upgrade_request import ODOO_TURN_LIMIT, ODOO_WAIT_LIMIT
 from .common import HOST, ODOO_HOST, ODOO_TOKEN, UpgradeQueueCase, odoo_response
 
 CONTRACT = "not-a-real-contract"
@@ -43,16 +43,8 @@ class OdooStepsCase(UpgradeQueueCase):
         self.env["runbot.database"].create({"name": f"{origin.dest}-all", "build_id": origin.id})
         return origin
 
-    def _pr_origin(self, **orchestrator_values):
-        """An origin build created by a PR's orchestrator."""
-        orchestrator = self._root(**orchestrator_values)
-        origin = orchestrator._add_child({"version_id": self.Version._get("19.0").id})
-        origin.write({"host": HOST, "local_state": "testing"})
-        self.env["runbot.database"].create({"name": f"{origin.dest}-all", "build_id": origin.id})
-        return origin
-
     def _run_queue_step(self, origin):
-        """The request of an origin build that ran its queue step, with the rest of the chain held."""
+        """The request of an origin build that ran its queue step, with the send build held."""
         self._write(origin, f"logs/{origin.dest}-origin.zip")
         self.assertEqual(origin._odoo_queue_results("queue.txt"), {})
         return self.Request.search([("origin_build_id", "=", origin.id)])
@@ -106,36 +98,19 @@ class TestOdooUpgradeSteps(OdooStepsCase):
         origin.local_result = "ko"
         self.assertIsNone(origin._odoo_queue_docker_params("queue.txt"))
 
-    def test_queue_step_creates_the_send_and_fetch_builds_held_under_the_origin_build(self):
+    def test_queue_step_creates_the_send_build_held_without_a_host(self):
         origin = self._origin(keep_host=True)
         request = self._run_queue_step(origin)
-        send, fetch = request.send_build_id, request.fetch_build_id
-        self.assertEqual(request.state, "queued")
-        for build, config in ((send, self.send_config), (fetch, self.fetch_config)):
-            with self.subTest(config=config.name):
-                self.assertEqual(
-                    (build.parent_id, build.config_id, build.orphan_result, build.local_state),
-                    (origin, config, False, "waiting"),
-                )
-                self.assertEqual((build.host, build.keep_host), (False, False), "a parent that keeps its host does not")
-                self.assertFalse(build.params_id.reference_build_id)
-                self.assertNotIn(build, self._to_assign())
+        send = request.send_build_id
+        self.assertEqual((request.state, send.local_state), ("queued", "waiting"))
+        self.assertEqual((send.parent_id, send.config_id, send.orphan_result), (origin, self.send_config, False))
+        self.assertEqual((send.host, send.keep_host), (False, False), "a parent that keeps its host does not hand it")
         self.assertEqual(
             send.params_id.config_data["dump_url"],
             f"https://{HOST}/runbot/static/build/{origin.dest}/logs/{origin.dest}-origin.zip",
         )
-        self.assertEqual(fetch.params_id.config_data[REQUEST_KEY], request.id)
-
-    def test_pr_without_the_fase_b_config_asks_for_no_turn(self):
-        self.Config.search([("name", "=", FASE_B_CONFIG)]).name = f"{FASE_B_CONFIG} (old)"
-        origin = self._pr_origin()
-        self._write(origin, f"logs/{origin.dest}-origin.zip")
-        self.assertEqual(origin._odoo_queue_results("queue.txt"), {"local_result": "ko"})
-        request = self.Request.search([("origin_build_id", "=", origin.id)])
-        self.assertEqual(request.state, "cancelled")
-        self.assertIn(f"No existe la config {FASE_B_CONFIG}", self._errors(origin)[0])
-        self.Request._skip_dead_builds()
-        self.assertEqual((request.send_build_id | request.fetch_build_id).mapped("local_result"), ["skipped"] * 2)
+        self.assertFalse(send.params_id.reference_build_id)
+        self.assertNotIn(send, self._to_assign())
 
     def test_queue_step_without_the_zip_asks_for_no_turn(self):
         origin = self._origin()
@@ -186,7 +161,7 @@ class TestOdooUpgradeSteps(OdooStepsCase):
         self.assertNotIn("send-db-to-upgrade", steps.mapped("name"))
         self.assertIn(self.env.ref("runbot_upgrade.build_config_step_odoo_queue"), steps)
 
-    def test_send_step_leaves_the_fetch_build_held(self):
+    def test_sent_request_waits_with_the_fetch_build_held(self):
         request = self._run_send_step()
         send, fetch = request.send_build_id, request.fetch_build_id
         self.assertEqual(
@@ -196,6 +171,10 @@ class TestOdooUpgradeSteps(OdooStepsCase):
         self.assertTrue(request.sent_date)
         self.assertIn("Request 4242 enviado a upgrade.odoo.com", self._messages(send))
         self.assertFalse([m for m in self._messages(send) if ODOO_TOKEN in m])
+        self.assertEqual(
+            (fetch.parent_id, fetch.config_id, fetch.host, fetch.orphan_result),
+            (request.origin_build_id, self.fetch_config, False, False),
+        )
         self.assertEqual(fetch.local_state, "waiting")
         self.assertNotIn(fetch, self._to_assign())
 
@@ -232,9 +211,8 @@ class TestOdooUpgradeSteps(OdooStepsCase):
                 self.assertTrue(self._errors(send)[0].startswith(error), self._errors(send))
                 self.assertEqual(request.state, "failed")
                 self.assertTrue(request.reason.startswith(error))
+                self.assertFalse(request.fetch_build_id)
                 self.assertGreater(self._cron_woken(), triggers)
-                self.Request._skip_dead_builds()
-                self.assertEqual(request.fetch_build_id.local_result, "skipped", "nobody will let it go")
 
     def test_send_build_that_fails_before_sending_frees_the_turn(self):
         request = self._queued()
@@ -329,6 +307,13 @@ class TestOdooUpgradeSteps(OdooStepsCase):
         self.assertEqual(rebuild._odoo_fetch_results("fetch.txt"), {"local_result": "ko"})
         self.assertIn(f"No se pudo reusar la base del build {previous.id}", self._errors(rebuild))
 
+    def test_fetch_build_of_a_chain_queued_before_finds_its_request(self):
+        """Before, the fetch build hung from the send build."""
+        request = self._queued()
+        fetch = self._held_child(request.send_build_id)
+        request.write({"state": "processing", "fetch_build_id": fetch.id})
+        self.assertEqual(fetch._get_odoo_fetch_request(), request)
+
     def test_failed_request_is_not_reused(self):
         request = self._sent()
         request.state = "failed"
@@ -406,98 +391,52 @@ class TestFaseBSteps(OdooStepsCase):
         request.state = "fetching"
         fetch = request.fetch_build_id
         fetch.write({"host": HOST, "local_state": "testing"})
-        # The cron runs while the fetch build brings the database back: the Fase B keeps waiting for it.
-        self.Request._cron_process_queue()
-        self.assertNotEqual(request.fase_b_build_id.local_state, "done")
         os.makedirs(fetch._path("logs", "upgraded.dump"))
         fetch._odoo_fetch_results("fetch.txt")
         self._write(fetch, f"logs/{fetch.dest}-upgraded.zip")
         return request
 
-    def test_pr_fase_b_waits_under_the_origin_build_with_the_stack_of_the_orchestrator(self):
+    def _fase_b(self, origin):
+        return origin.children_ids.filtered(lambda build: build.config_id == self.fase_b_config)
+
+    def test_pr_fase_b_hangs_from_the_origin_build_with_the_stack_of_the_orchestrator(self):
+        orchestrator = self._root()
         orchestrator_params = self.base_params.copy(
             {"version_id": self.Version._get("20.0").id, "config_data": {"db_name": "upgrading"}}
         )
-        origin = self._pr_origin(params_id=orchestrator_params.id)
-        request = self._fetched(origin)
-        fetch, fase_b = request.fetch_build_id, request.fase_b_build_id
-        self.assertEqual(origin.children_ids, request.send_build_id | fetch | fase_b, "the chain hangs from the origin")
+        orchestrator.params_id = orchestrator_params
+        origin = orchestrator._add_child({"version_id": self.Version._get("19.0").id})
+        origin.write({"host": HOST, "local_state": "testing"})
+        self.env["runbot.database"].create({"name": f"{origin.dest}-all", "build_id": origin.id})
+        fetch = self._fetched(origin).fetch_build_id
+        fetch._spawn_fase_b()
+        fase_b = self._fase_b(origin)
+        self.assertEqual(len(fase_b), 1)
         self.assertEqual(
-            (fase_b.config_id, fase_b.orphan_result, fase_b.version_id, fase_b.local_state, fase_b.host),
-            (self.fase_b_config, False, orchestrator_params.version_id, "waiting", False),
+            (fase_b.orphan_result, fase_b.host, fase_b.version_id),
+            (False, False, orchestrator_params.version_id),
         )
         self.assertEqual(fase_b.params_id.config_data.dict, {"db_name": "upgrading", "dump_build_id": fetch.id})
-        fetch._spawn_fase_b()
-        self.assertEqual(fase_b.local_state, "pending")
-        self.assertTrue(any(m.startswith("Fase B largada") for m in self._messages(fetch)))
-
-    def test_pr_fase_b_needs_the_zip(self):
-        request = self._fetched(self._pr_origin())
-        fetch = request.fetch_build_id
-        os.remove(fetch._path("logs", f"{fetch.dest}-upgraded.zip"))
-        fetch._spawn_fase_b()
-        self.assertEqual(request.fase_b_build_id.mapped("local_result"), ["skipped"])
-        self.assertTrue(request.fase_b_build_id.orphan_result, "the fetch build gives the result")
-        self.assertEqual(fetch.local_result, "ko")
-
-    def test_killed_fase_b_is_not_let_go(self):
-        request = self._fetched(self._pr_origin())
-        fase_b = request.fase_b_build_id
-        fase_b._ask_kill()
-        self.assertEqual(fase_b.local_state, "waiting", "runbot leaves it")
-        request.fetch_build_id._spawn_fase_b()
-        self.assertEqual((fase_b.local_state, fase_b.local_result), ("done", "killed"))
-
-    def test_rebuild_of_the_fetch_build_gets_a_new_fase_b_on_its_zip(self):
-        origin = self._pr_origin()
-        request = self._fetched(origin)
-        previous, held = request.fetch_build_id, request.fase_b_build_id
-        previous.write({"local_state": "done", "local_result": "ko"})
-        # Before the cron skips the held Fase B: it would restore the zip that the first fetch build never made.
-        rebuild = previous._rebuild()
-        rebuild.write({"host": HOST, "local_state": "testing"})
+        self.assertTrue(any(m.startswith("Fase B creada") for m in self._messages(fetch)))
+        # A Rebuild of the fetch build: only the new Fase B counts in the origin build.
+        fetch.local_state = "done"
+        rebuild = fetch._rebuild()
         self._write(rebuild, f"logs/{rebuild.dest}-upgraded.zip")
         rebuild._spawn_fase_b()
-        self.assertEqual((held.local_result, held.orphan_result), ("skipped", True), "it no longer counts")
-        fase_b = request.fase_b_build_id
-        self.assertNotEqual(fase_b, held)
-        self.assertEqual((fase_b.parent_id, fase_b.local_state, fase_b.host), (origin, "pending", False))
-        self.assertEqual(fase_b.params_id.config_data["dump_build_id"], rebuild.id)
+        new = self._fase_b(origin) - fase_b
+        self.assertEqual((fase_b.orphan_result, new.orphan_result), (True, False))
+        self.assertEqual(new.params_id.config_data["dump_build_id"], rebuild.id)
 
-    def test_request_queued_before_the_change_gets_its_fetch_build_when_sent(self):
-        request = self._queued()
-        (request.fetch_build_id | request.fase_b_build_id)._skip()
-        request.write({"fetch_build_id": False, "fase_b_build_id": False})
-        request.state = "sending"
-        send = request.send_build_id
-        self._write(
-            send,
-            "create_response.json",
-            {"result": {"token": ODOO_TOKEN, "assigned_host_uri": ODOO_HOST, "request_id": 4242}},
-        )
-        self._write(send, "process_response.json", {"result": {}})
-        send._odoo_send_results("send.txt")
-        fetch = request.fetch_build_id
-        self.assertEqual(
-            (request.state, fetch.parent_id, fetch.local_state), ("processing", request.origin_build_id, "waiting")
-        )
-        self.assertEqual(fetch.params_id.config_data[REQUEST_KEY], request.id)
-
-    def test_fetch_build_queued_before_the_change_gets_its_fase_b(self):
-        """A fetch build created by the send build, before the Fase B was created up front."""
-        origin = self._pr_origin()
-        request = self._fetched(origin)
-        request.fase_b_build_id._skip()
-        fetch = request.send_build_id._add_child({"config_id": self.fetch_config.id, **HELD_BUILD})
-        request.write({"fetch_build_id": fetch.id, "fase_b_build_id": False})
-        fetch.write({"host": HOST, "local_state": "testing"})
-        self.assertNotIn(REQUEST_KEY, fetch.params_id.config_data)
-        self.assertEqual(fetch._get_odoo_fetch_request(), request)
-        self._write(fetch, f"logs/{fetch.dest}-upgraded.zip")
+    def test_pr_fase_b_needs_the_zip(self):
+        orchestrator = self._root()
+        origin = orchestrator._add_child({})
+        origin.write({"host": HOST, "local_state": "testing"})
+        self.env["runbot.database"].create({"name": f"{origin.dest}-all", "build_id": origin.id})
+        fetch = self._fetched(origin).fetch_build_id
+        os.remove(fetch._path("logs", f"{fetch.dest}-upgraded.zip"))
         fetch._spawn_fase_b()
-        fase_b = request.fase_b_build_id
-        self.assertEqual((fase_b.parent_id, fase_b.local_state), (origin, "pending"))
-        self.assertEqual(fase_b.params_id.config_data["dump_build_id"], fetch.id)
+        self.assertFalse(self._fase_b(origin))
+        self.assertEqual(fetch.local_result, "ko")
 
     def test_nightly_fase_b_is_an_orphan_on_the_target_version_with_the_branch_heads(self):
         version_20 = self.Version._get("20.0")
@@ -526,27 +465,23 @@ class TestFaseBSteps(OdooStepsCase):
         )
         self.Batch.create({"bundle_id": bundle.id, "state": "done", "commit_link_ids": [(6, 0, link.ids)]})
         origin = self._origin(params_id=self.nightly_params.copy({"version_id": self.Version._get("19.0").id}).id)
-        request = self._fetched(origin)
-        fetch, fase_b = request.fetch_build_id, request.fase_b_build_id
-        self.assertTrue(fase_b, self._messages(origin))
+        fetch = self._fetched(origin).fetch_build_id
+        fetch._spawn_fase_b()
+        fase_b = self._fase_b(origin)
+        self.assertEqual(len(fase_b), 1, self._messages(fetch))
         self.assertEqual(
-            (fase_b.parent_id, fase_b.config_id, fase_b.orphan_result, fase_b.local_state),
-            (origin, self.fase_b_config, True, "waiting"),
+            (fase_b.config_id, fase_b.orphan_result, fase_b.version_id, fase_b.params_id.trigger_id),
+            (self.fase_b_config, True, version_20, trigger_b),
         )
-        self.assertEqual((fase_b.version_id, fase_b.params_id.trigger_id), (version_20, trigger_b))
         self.assertEqual(fase_b.params_id.config_data["dump_build_id"], fetch.id)
         self.assertEqual(fase_b.params_id.commit_link_ids.commit_id, head)
-        self.assertTrue(any("1 commits (1 movidos a la punta de su rama)" in m for m in self._messages(origin)))
-        fetch._spawn_fase_b()
-        self.assertEqual(fase_b.local_state, "pending")
+        self.assertIn("1 commits (1 movidos a la punta de su rama)", self._messages(fetch)[-1])
 
     def test_nightly_without_its_trigger_only_logs(self):
         origin = self._origin(params_id=self.nightly_params.id)
-        request = self._fetched(origin)
-        self.assertTrue(any(m.startswith("Nightly: no se crea Fase B") for m in self._messages(origin)))
-        fetch = request.fetch_build_id
+        fetch = self._fetched(origin).fetch_build_id
         fetch._spawn_fase_b()
-        self.assertFalse(request.fase_b_build_id)
+        self.assertFalse(self._fase_b(origin))
         self.assertEqual(fetch.local_result, "ok", "the canonical base stays green")
         self.assertTrue(any(m.startswith("Nightly: no se crea Fase B") for m in self._messages(fetch)))
 

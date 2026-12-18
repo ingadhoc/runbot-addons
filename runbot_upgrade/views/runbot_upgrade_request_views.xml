@@ -16,7 +16,6 @@
                 <field name="origin_build_id"/>
                 <field name="send_build_id"/>
                 <field name="fetch_build_id"/>
-                <field name="fase_b_build_id"/>
                 <field name="odoo_request_id"/>
                 <field name="odoo_status"/>
                 <field name="state"/>
@@ -38,7 +37,6 @@
                             <field name="origin_build_id"/>
                             <field name="send_build_id"/>
                             <field name="fetch_build_id"/>
-                            <field name="fase_b_build_id"/>
                             <field name="version_id"/>
                         </group>
                         <group string="Dates">

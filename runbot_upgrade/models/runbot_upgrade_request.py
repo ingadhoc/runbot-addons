@@ -14,11 +14,9 @@ ODOO_PENDING_STATUSES = ("pending", "progress")
 # The request holds the turn in these states: its database is on its way to upgrade.odoo.com, there or back.
 ACTIVE_STATES = ("sending", "processing", "fetching")
 QUEUE_STATES = ("queued", *ACTIVE_STATES)
-# A child copies the host of a parent that keeps it: the builds of the chain take any host.
-ANY_HOST = {"host": False, "keep_host": False}
 # A held build waits for its turn and takes no slot: runbot assigns only pending builds, and the parent of a waiting
-# build has not ended.
-HELD_BUILD = {**ANY_HOST, "local_state": "waiting", "global_state": "waiting"}
+# build has not ended. The host is explicit because a child copies the host of a parent that keeps it.
+HELD_BUILD = {"host": False, "keep_host": False, "local_state": "waiting", "global_state": "waiting"}
 QUEUE_LOG = "queue-odoo-upgrade"
 QUEUE_CRON = "runbot_upgrade.ir_cron_process_odoo_queue"
 
@@ -27,9 +25,8 @@ class RunbotUpgradeRequest(models.Model):
     """A turn at upgrade.odoo.com, which runs one request at a time: a new one archives the one in progress.
 
     The requests take the turn by order of arrival (``id``). The origin build prepares the database, the send build
-    sends it, the fetch build brings it back and the Fase B tests it on the target version. The origin build creates
-    the other three when it queues, as its children, held (HELD_BUILD): the cron makes the send and fetch builds
-    pending, and the fetch build lets the Fase B go.
+    sends it and the fetch build brings it back. The last two are created ahead of their turn and held (HELD_BUILD)
+    until the cron makes them pending.
     """
 
     _name = "runbot.upgrade.request"
@@ -39,7 +36,6 @@ class RunbotUpgradeRequest(models.Model):
     origin_build_id = fields.Many2one("runbot.build", "Origin build", required=True, index=True, ondelete="cascade")
     send_build_id = fields.Many2one("runbot.build", "Send build", index="btree_not_null", ondelete="set null")
     fetch_build_id = fields.Many2one("runbot.build", "Fetch build", index="btree_not_null", ondelete="set null")
-    fase_b_build_id = fields.Many2one("runbot.build", "Fase B build", index="btree_not_null", ondelete="set null")
     version_id = fields.Many2one(related="origin_build_id.version_id", store=True)
     state = fields.Selection(
         [
@@ -116,12 +112,11 @@ class RunbotUpgradeRequest(models.Model):
         if not self.search_count([("state", "in", ACTIVE_STATES)]):
             self.search([("state", "=", "queued")], order="id", limit=1)._give_turn()
         self._cancel_late_requests()
-        self._skip_dead_builds()
 
     def _close_dropped_chains(self):
         """Take out of the queue the requests whose chain nobody waits for: a Rebuild of the origin build or of a
-        build above it, a Kill of the build that waits for the turn, of the fetch build or of one above them, a build
-        that ended before the request moved on, or one that held the turn past ODOO_TURN_LIMIT."""
+        build above it, a Kill of any build of the chain, a build that ended before the request moved on, or one that
+        held the turn past ODOO_TURN_LIMIT."""
         now = fields.Datetime.now()
         for request in self:
             if request.state in ("processing", "fetching"):
@@ -141,12 +136,12 @@ class RunbotUpgradeRequest(models.Model):
                         "reason": f"El build {waiting.id} terminó sin que el pedido avanzara ({request.state})",
                     }
                 )
-            elif request._is_killed(waiting | request.fetch_build_id):
+            elif request._is_killed(waiting):
                 reason = "Se mató el build desde runbot"
                 request.write({"state": "cancelled", "end_date": now, "reason": reason})
-                held = (waiting | request.fetch_build_id).filtered(lambda build: build.local_state == "waiting")
-                held.write({"local_state": "done", "local_result": "killed"})
-                if waiting.local_state != "done":
+                if waiting.local_state == "waiting":
+                    waiting.write({"local_state": "done", "local_result": "killed"})
+                else:
                     # The kill came while the cron gave the turn: runbot still saw a held build.
                     waiting._ask_kill(message=reason)
             elif request.state in ("sending", "fetching"):
@@ -161,34 +156,6 @@ class RunbotUpgradeRequest(models.Model):
                     # Before the kill: a killed build is not ko, and it never runs its notify-nightly-ko step.
                     waiting._notify_nightly_ko()
                     waiting._ask_kill(message=reason)
-
-    @api.model
-    def _skip_dead_builds(self):
-        """Skip the held builds that nothing will let go: the cron lets the send build go while the request is queued
-        and the fetch build while it is processing, and the fetch build lets the Fase B go in its last step. A build
-        left waiting keeps the origin build waiting, and the orchestrator above it. A skipped Fase B leaves the result
-        of the origin build: the build that failed before it gives it."""
-        held = self.search(
-            [
-                "|",
-                "|",
-                ("send_build_id.local_state", "=", "waiting"),
-                ("fetch_build_id.local_state", "=", "waiting"),
-                ("fase_b_build_id.local_state", "=", "waiting"),
-            ]
-        )
-        dead = self.env["runbot.build"]
-        for request in held:
-            if request.state != "queued":
-                dead |= request.send_build_id
-            if request.state not in ("queued", "sending", "processing"):
-                dead |= request.fetch_build_id
-        dead = dead.filtered(lambda build: build.local_state == "waiting")
-        dead._skip()
-        fase_b = held.filtered(lambda request: request.fetch_build_id.local_state == "done").fase_b_build_id
-        fase_b = fase_b.filtered(lambda build: build.local_state == "waiting")
-        fase_b.orphan_result = True
-        fase_b._skip()
 
     def _is_killed(self, build):
         """Whether someone killed ``build`` or one above it. Runbot kills only pending, testing and running
@@ -242,7 +209,7 @@ class RunbotUpgradeRequest(models.Model):
         self.write(values)
 
     def _end(self, state, reason):
-        """Take the request out of the queue and wake the cron to give the turn to the next one."""
+        """Take the request out of the queue, done or failed, and wake the cron to give the turn to the next one."""
         self.write({"state": state, "end_date": fields.Datetime.now(), "reason": reason or False})
         self._trigger_queue()
 
