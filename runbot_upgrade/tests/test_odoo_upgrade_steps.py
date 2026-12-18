@@ -172,7 +172,8 @@ class TestOdooUpgradeSteps(OdooStepsCase):
         self.assertIn("Request 4242 enviado a upgrade.odoo.com", self._messages(send))
         self.assertFalse([m for m in self._messages(send) if ODOO_TOKEN in m])
         self.assertEqual(
-            (fetch.parent_id, fetch.config_id, fetch.host, fetch.orphan_result), (send, self.fetch_config, False, False)
+            (fetch.parent_id, fetch.config_id, fetch.host, fetch.orphan_result),
+            (request.origin_build_id, self.fetch_config, False, False),
         )
         self.assertEqual(fetch.local_state, "waiting")
         self.assertNotIn(fetch, self._to_assign())
@@ -306,6 +307,13 @@ class TestOdooUpgradeSteps(OdooStepsCase):
         self.assertEqual(rebuild._odoo_fetch_results("fetch.txt"), {"local_result": "ko"})
         self.assertIn(f"No se pudo reusar la base del build {previous.id}", self._errors(rebuild))
 
+    def test_fetch_build_of_a_chain_queued_before_finds_its_request(self):
+        """Before, the fetch build hung from the send build."""
+        request = self._queued()
+        fetch = self._held_child(request.send_build_id)
+        request.write({"state": "processing", "fetch_build_id": fetch.id})
+        self.assertEqual(fetch._get_odoo_fetch_request(), request)
+
     def test_failed_request_is_not_reused(self):
         request = self._sent()
         request.state = "failed"
@@ -388,7 +396,10 @@ class TestFaseBSteps(OdooStepsCase):
         self._write(fetch, f"logs/{fetch.dest}-upgraded.zip")
         return request
 
-    def test_pr_fase_b_hangs_from_the_fetch_build_with_the_stack_of_the_orchestrator(self):
+    def _fase_b(self, origin):
+        return origin.children_ids.filtered(lambda build: build.config_id == self.fase_b_config)
+
+    def test_pr_fase_b_hangs_from_the_origin_build_with_the_stack_of_the_orchestrator(self):
         orchestrator = self._root()
         orchestrator_params = self.base_params.copy(
             {"version_id": self.Version._get("20.0").id, "config_data": {"db_name": "upgrading"}}
@@ -399,14 +410,22 @@ class TestFaseBSteps(OdooStepsCase):
         self.env["runbot.database"].create({"name": f"{origin.dest}-all", "build_id": origin.id})
         fetch = self._fetched(origin).fetch_build_id
         fetch._spawn_fase_b()
-        fase_b = fetch.children_ids
+        fase_b = self._fase_b(origin)
         self.assertEqual(len(fase_b), 1)
         self.assertEqual(
-            (fase_b.config_id, fase_b.orphan_result, fase_b.version_id),
-            (self.fase_b_config, False, orchestrator_params.version_id),
+            (fase_b.orphan_result, fase_b.host, fase_b.version_id),
+            (False, False, orchestrator_params.version_id),
         )
         self.assertEqual(fase_b.params_id.config_data.dict, {"db_name": "upgrading", "dump_build_id": fetch.id})
         self.assertTrue(any(m.startswith("Fase B creada") for m in self._messages(fetch)))
+        # A Rebuild of the fetch build: only the new Fase B counts in the origin build.
+        fetch.local_state = "done"
+        rebuild = fetch._rebuild()
+        self._write(rebuild, f"logs/{rebuild.dest}-upgraded.zip")
+        rebuild._spawn_fase_b()
+        new = self._fase_b(origin) - fase_b
+        self.assertEqual((fase_b.orphan_result, new.orphan_result), (True, False))
+        self.assertEqual(new.params_id.config_data["dump_build_id"], rebuild.id)
 
     def test_pr_fase_b_needs_the_zip(self):
         orchestrator = self._root()
@@ -416,7 +435,7 @@ class TestFaseBSteps(OdooStepsCase):
         fetch = self._fetched(origin).fetch_build_id
         os.remove(fetch._path("logs", f"{fetch.dest}-upgraded.zip"))
         fetch._spawn_fase_b()
-        self.assertFalse(fetch.children_ids)
+        self.assertFalse(self._fase_b(origin))
         self.assertEqual(fetch.local_result, "ko")
 
     def test_nightly_fase_b_is_an_orphan_on_the_target_version_with_the_branch_heads(self):
@@ -448,7 +467,7 @@ class TestFaseBSteps(OdooStepsCase):
         origin = self._origin(params_id=self.nightly_params.copy({"version_id": self.Version._get("19.0").id}).id)
         fetch = self._fetched(origin).fetch_build_id
         fetch._spawn_fase_b()
-        fase_b = fetch.children_ids
+        fase_b = self._fase_b(origin)
         self.assertEqual(len(fase_b), 1, self._messages(fetch))
         self.assertEqual(
             (fase_b.config_id, fase_b.orphan_result, fase_b.version_id, fase_b.params_id.trigger_id),
@@ -462,7 +481,7 @@ class TestFaseBSteps(OdooStepsCase):
         origin = self._origin(params_id=self.nightly_params.id)
         fetch = self._fetched(origin).fetch_build_id
         fetch._spawn_fase_b()
-        self.assertFalse(fetch.children_ids)
+        self.assertFalse(self._fase_b(origin))
         self.assertEqual(fetch.local_result, "ok", "the canonical base stays green")
         self.assertTrue(any(m.startswith("Nightly: no se crea Fase B") for m in self._messages(fetch)))
 

@@ -8,9 +8,8 @@ reunir lo que hoy vive como código de steps en la configuración de runbot.
 La prueba de una actualización tiene dos fases:
 
 - **Fase A**: prepara una base en la versión de origen, la manda a
-  upgrade.odoo.com y trae la base migrada. Son tres builds, cada uno hijo del
-  anterior: el de origen (*origin*), el de envío (*send*) y el de bajada
-  (*fetch*).
+  upgrade.odoo.com y trae la base migrada. Son tres builds: el de origen
+  (*origin*) y, colgados de él, el de envío (*send*) y el de bajada (*fetch*).
 - **Fase B**: restaura esa base migrada en la versión de destino y la actualiza
   con los módulos y los scripts de esa versión.
 
@@ -35,17 +34,20 @@ Características
   - el build de bajada (config ``Upgrade db: fetch from Odoo``) la trae en
     ``get-db-from-odoo``, la normaliza, la sube al release y crea la Fase B.
 
-  Cada build deja creado al siguiente, en estado ``waiting``, sin host y sin
-  ocupar lugar. Un cron cada 5 min le da el turno al pedido más viejo y pasa su
-  build de envío a ``pending``, le pregunta a upgrade.odoo.com cómo va el que
-  está allá y, cuando termina, hace lo mismo con el de bajada. En su vuelta
-  siguiente cierra los builds en espera de una cadena que alguien mató o
-  relanzó. Los demás builds de runbot no pasan por la fila.
+  Cada build deja creado al siguiente como hijo del de origen, en estado
+  ``waiting``, sin host y sin ocupar lugar; la Fase B también cuelga del de
+  origen, así la cadena entera se ve en él. Un cron cada 5 min le da el turno
+  al pedido más viejo y pasa su build de envío a ``pending``, le pregunta a
+  upgrade.odoo.com cómo va el que está allá y, cuando termina, hace lo mismo
+  con el de bajada. En su vuelta siguiente cierra los builds en espera de una
+  cadena que alguien mató o relanzó. Los demás builds de runbot no pasan por la
+  fila.
 
   El turno se libera al bajar la base. Si los de adelante no entran en una hora,
   el pedido corta apenas llega; si pasa una hora en la fila, también.
   Un relanzamiento del build de bajada con la base ya bajada la reusa sin
-  pedírsela de nuevo a Odoo.
+  pedírsela de nuevo a Odoo, y la Fase B anterior deja de contar en el
+  resultado.
 
   El aviso de ``notify-nightly-ko`` usa el webhook del parámetro de sistema
   ``runbot_upgrade.nightly_ko_webhook``; sin él, no avisa.

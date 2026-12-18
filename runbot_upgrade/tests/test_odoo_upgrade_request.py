@@ -53,7 +53,7 @@ class TestOdooUpgradeRequest(UpgradeQueueCase):
         fetch = self._to_processing(request)
         self.assertEqual((fetch.local_state, fetch.host), ("waiting", False))
         self.assertNotIn(fetch, self._to_assign())
-        self.assertEqual(send.global_state, "waiting", "the chain has not ended")
+        self.assertEqual(origin.global_state, "waiting", "the chain has not ended")
         with self._odoo_answers({"result": {"status": "done"}}):
             self.Request._cron_process_queue()
         self.assertEqual(fetch.local_state, "pending")

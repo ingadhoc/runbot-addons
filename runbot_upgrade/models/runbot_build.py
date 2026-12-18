@@ -292,7 +292,8 @@ echo "upgrade request $REQUEST_ID submitted ok"
 
     def _odoo_send_results(self, log_path):
         """return_value of the send-db-to-upgrade step: runbot ignores the exit code of a python step, so the result
-        of the send is read here. A sent request waits for upgrade.odoo.com with the fetch build held."""
+        of the send is read here. A sent request waits for upgrade.odoo.com with the fetch build held, a child of
+        the origin build."""
         self.ensure_one()
         request = self._get_odoo_request("sending", "send_build_id")
         if not request:
@@ -336,7 +337,7 @@ echo "upgrade request $REQUEST_ID submitted ok"
             }
         )
         self._log(SEND_LOG, "Request %s enviado a upgrade.odoo.com" % request_id)
-        request.fetch_build_id = self._add_child(
+        request.fetch_build_id = request.origin_build_id._add_child(
             {"config_id": self.env.ref(FETCH_CONFIG).id, **HELD_BUILD},
             description=f"Fase A, bajada de upgrade.odoo.com del request {request_id}",
             reference_parent=False,
@@ -351,10 +352,16 @@ echo "upgrade request $REQUEST_ID submitted ok"
         )
 
     def _get_odoo_fetch_request(self):
-        """Request of the chain of this fetch build: a Rebuild of the fetch build keeps its parent, the send build."""
+        """Request of the chain of this fetch build: a Rebuild of the fetch build keeps its parent, the origin build,
+        or the send build in a chain queued before the fetch build hung from the origin build."""
         if not self.parent_id:
             return self.env["runbot.upgrade.request"]
-        return self.env["runbot.upgrade.request"].sudo().search([("send_build_id", "=", self.parent_id.id)], limit=1)
+        parent = self.parent_id.id
+        return (
+            self.env["runbot.upgrade.request"]
+            .sudo()
+            .search(["|", ("origin_build_id", "=", parent), ("send_build_id", "=", parent)], limit=1)
+        )
 
     def _odoo_reuses_fetch(self, request):
         """A Rebuild of the fetch build after the download reuses it: upgrade.odoo.com may have another request now."""
@@ -617,7 +624,7 @@ echo "normalized zip ready: {zip_path}"
 
     def _spawn_fase_b(self):
         """spawn-fase-b step, the last of the fetch build: create the Fase B on the zip just made, with
-        dump_build_id = this build. In a PR, a child of the fetch build with the stack of the orchestrator, the
+        dump_build_id = this build, as a child of the origin build. In a PR, with the stack of the orchestrator, the
         parent of the origin build. In the nightly, an orphan child on the target version with the head of each
         branch: any failure there is only logged, because the fetch build must stay green, it is the canonical base."""
         self.ensure_one()
@@ -629,9 +636,12 @@ echo "normalized zip ready: {zip_path}"
             self._log(func, "Este build no viene de la fila de upgrade.odoo.com: no se crea Fase B", level="ERROR")
             self._kill(result="ko")
             return
-        parent = request.origin_build_id.parent_id
+        origin = request.origin_build_id
+        # A Rebuild of the fetch build: the Fase B of the previous one no longer counts in the origin build.
+        origin.children_ids.filtered(lambda build: build.params_id.config_id == fase_b_config).orphan_result = True
+        parent = origin.parent_id
         if not parent:
-            self._spawn_nightly_fase_b(fase_b_config, zip_rel_path)
+            self._spawn_nightly_fase_b(origin, fase_b_config, zip_rel_path)
         elif not fase_b_config:
             self._log(func, f"No existe la config {FASE_B_CONFIG}: no se crea Fase B", level="ERROR")
             self._kill(result="ko")
@@ -642,13 +652,15 @@ echo "normalized zip ready: {zip_path}"
             pparams = parent.params_id
             config_data = dict(pparams.config_data or {})
             config_data["dump_build_id"] = self.id
-            child = self._add_child(
+            child = origin._add_child(
                 {
                     "config_id": fase_b_config.id,
                     "version_id": pparams.version_id.id,
                     "dockerfile_id": pparams.dockerfile_id.id,
                     "config_data": config_data,
                     "commit_link_ids": [(6, 0, pparams.commit_link_ids.ids)],
+                    "host": False,
+                    "keep_host": False,
                 },
                 description=f"Fase B sobre el zip de la Fase A {self.id} (siembra del PR)",
             )
@@ -661,7 +673,7 @@ echo "normalized zip ready: {zip_path}"
                 log_type="markdown",
             )
 
-    def _spawn_nightly_fase_b(self, fase_b_config, zip_rel_path):
+    def _spawn_nightly_fase_b(self, origin, fase_b_config, zip_rel_path):
         func = "spawn-fase-b"
         try:
             params = self.params_id
@@ -703,7 +715,7 @@ echo "normalized zip ready: {zip_path}"
                     )
                     fresh += 1
                 link_ids.append(link.id)
-            child = self._add_child(
+            child = origin._add_child(
                 {
                     "config_id": fase_b_config.id,
                     "trigger_id": trigger_b.id,
@@ -712,6 +724,8 @@ echo "normalized zip ready: {zip_path}"
                     # Same keys as a PR's Fase B: db <dest>-upgrading, no pip install of requirements.
                     "config_data": {"db_name": "upgrading", "skip_requirements": True, "dump_build_id": self.id},
                     "commit_link_ids": [(6, 0, link_ids)],
+                    "host": False,
+                    "keep_host": False,
                 },
                 orphan=True,
                 description=f"Fase B nocturna sobre el zip de la Fase A {self.id} ({target_name}, puntas de rama)",
