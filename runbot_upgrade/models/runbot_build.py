@@ -7,7 +7,7 @@ from odoo import fields, models
 from odoo.addons.runbot.common import DEFAULT_MAX_FILE_SIZE, make_github_session
 from odoo.addons.runbot.container import Command
 
-from .runbot_upgrade_request import HELD_BUILD, ODOO_PROCESS_LIMIT, QUEUE_LOG
+from .runbot_upgrade_request import ANY_HOST, HELD_BUILD, ODOO_PROCESS_LIMIT, QUEUE_LOG
 
 API_TIMEOUT = 30
 # A call to upgrade.odoo.com that hangs would hold the turn of the whole queue until the step limit.
@@ -24,6 +24,9 @@ SEND_CONFIG = "runbot_upgrade.build_config_odoo_send"
 FETCH_CONFIG = "runbot_upgrade.build_config_odoo_fetch"
 SEND_LOG = "send-db-to-upgrade"
 FETCH_LOG = "get-db-from-odoo"
+FASE_B_LOG = "spawn-fase-b"
+# config_data key of the fetch build: its request, also after a Rebuild, which keeps the params.
+REQUEST_KEY = "upgrade_request_id"
 NO_TURN = "El build %s no tiene el turno de upgrade.odoo.com: relanzá desde el orquestador o la nightly."
 UPGRADE_SERVER_NAME = "https://upgrade.odoo.com"
 DATA_SERVER_USER = "odoo"
@@ -196,8 +199,10 @@ echo "origin zip ready: {self.dest}-origin.zip"
         return self._odoo_docker_params(script, log_path)
 
     def _odoo_queue_results(self, log_path):
-        """return_value of the queue-odoo-upgrade step: queue the origin build and create its send build, held until
-        the queue gives it the turn."""
+        """return_value of the queue-odoo-upgrade step: queue the origin build and create the rest of its chain as its
+        children, held until their turn: the send build, the fetch build and the Fase B. The origin build shows the
+        whole chain. In the nightly a Fase B that cannot be made is only logged: the fetch build gives the canonical
+        base anyway."""
         self.ensure_one()
         if self.local_result == "ko":
             return {}
@@ -217,7 +222,32 @@ echo "origin zip ready: {self.dest}-origin.zip"
             description=f"Fase A, envío a upgrade.odoo.com de la base del build {self.id}",
             reference_parent=False,
         )
+        fetch = self._odoo_create_fetch(request)
+        try:
+            with self.env.cr.savepoint():
+                request.fase_b_build_id = self._odoo_create_fase_b(fetch, held=True)
+        except Exception as e:
+            if self.parent_id:
+                message = f"No se pudo crear la Fase B: {e}. No se pide turno a upgrade.odoo.com"
+                self._log(QUEUE_LOG, message, level="ERROR")
+                request._end("cancelled", message)
+                return {"local_result": "ko"}
+            self._log(FASE_B_LOG, f"Nightly: {e}")
         return {}
+
+    def _odoo_create_fetch(self, request):
+        """Create the fetch build of ``request``, held under this origin build. Its config_data carries the request,
+        which a Rebuild keeps."""
+        request.fetch_build_id = self._add_child(
+            {
+                "config_id": self.env.ref(FETCH_CONFIG).id,
+                "config_data": {**self.params_id.config_data, REQUEST_KEY: request.id},
+                **HELD_BUILD,
+            },
+            description=f"Fase A, bajada de upgrade.odoo.com de la base del build {self.id}",
+            reference_parent=False,
+        )
+        return request.fetch_build_id
 
     def _odoo_send_docker_params(self, log_path):
         """docker_params of the send-db-to-upgrade step, in the send build: on its turn, dump the restored database
@@ -335,12 +365,10 @@ echo "upgrade request $REQUEST_ID submitted ok"
                 "odoo_host": result.get("assigned_host_uri"),
             }
         )
+        if not request.fetch_build_id:
+            # A request queued before the fetch build was created up front.
+            request.origin_build_id._odoo_create_fetch(request)
         self._log(SEND_LOG, "Request %s enviado a upgrade.odoo.com" % request_id)
-        request.fetch_build_id = self._add_child(
-            {"config_id": self.env.ref(FETCH_CONFIG).id, **HELD_BUILD},
-            description=f"Fase A, bajada de upgrade.odoo.com del request {request_id}",
-            reference_parent=False,
-        )
         return {}
 
     def _get_odoo_request(self, state, build_field):
@@ -351,10 +379,15 @@ echo "upgrade request $REQUEST_ID submitted ok"
         )
 
     def _get_odoo_fetch_request(self):
-        """Request of the chain of this fetch build: a Rebuild of the fetch build keeps its parent, the send build."""
+        """Request of the chain of this fetch build, by the id in its config_data: a Rebuild keeps the params."""
+        requests_model = self.env["runbot.upgrade.request"].sudo()
+        request_id = self.params_id.config_data.get(REQUEST_KEY)
+        if request_id:
+            return requests_model.browse(int(request_id)).exists()
+        # A fetch build queued before the Fase B was created up front hangs from its send build.
         if not self.parent_id:
-            return self.env["runbot.upgrade.request"]
-        return self.env["runbot.upgrade.request"].sudo().search([("send_build_id", "=", self.parent_id.id)], limit=1)
+            return requests_model
+        return requests_model.search([("send_build_id", "=", self.parent_id.id)], limit=1)
 
     def _odoo_reuses_fetch(self, request):
         """A Rebuild of the fetch build after the download reuses it: upgrade.odoo.com may have another request now."""
@@ -616,118 +649,138 @@ echo "normalized zip ready: {zip_path}"
     # --- Fase B, release and notice -----------------------------------------
 
     def _spawn_fase_b(self):
-        """spawn-fase-b step, the last of the fetch build: create the Fase B on the zip just made, with
-        dump_build_id = this build. In a PR, a child of the fetch build with the stack of the orchestrator, the
-        parent of the origin build. In the nightly, an orphan child on the target version with the head of each
-        branch: any failure there is only logged, because the fetch build must stay green, it is the canonical base."""
+        """spawn-fase-b step, the last of the fetch build: let go the Fase B held under the origin build, which restores
+        the zip just made. A Rebuild of the fetch build, or a chain queued before the Fase B was created up front, gets
+        a new Fase B on its own zip. In the nightly a failure is only logged: the fetch build must stay green, it is the
+        canonical base."""
         self.ensure_one()
-        func = "spawn-fase-b"
-        fase_b_config = self.env["runbot.build.config"].search([("name", "=", FASE_B_CONFIG)], limit=1)
         request = self._get_odoo_fetch_request()
-        zip_rel_path = f"logs/{self.dest}-upgraded.zip"
         if not request:
-            self._log(func, "Este build no viene de la fila de upgrade.odoo.com: no se crea Fase B", level="ERROR")
+            self._log(FASE_B_LOG, "Este build no viene de la fila de upgrade.odoo.com: no hay Fase B", level="ERROR")
             self._kill(result="ko")
             return
-        parent = request.origin_build_id.parent_id
-        if not parent:
-            self._spawn_nightly_fase_b(fase_b_config, zip_rel_path)
-        elif not fase_b_config:
-            self._log(func, f"No existe la config {FASE_B_CONFIG}: no se crea Fase B", level="ERROR")
-            self._kill(result="ko")
-        elif not self._is_file(zip_rel_path):
-            self._log(func, f"No existe {zip_rel_path}: no se crea Fase B", level="ERROR")
+        origin = request.origin_build_id
+        held = request.fase_b_build_id.filtered(lambda build: build.local_state == "waiting")
+        zip_rel_path = f"logs/{self.dest}-upgraded.zip"
+        if not self._is_file(zip_rel_path):
+            # Like a skip by the cron: the fetch build gives the result of the origin build.
+            held.orphan_result = True
+            held._skip()
+            self._odoo_fase_b_failed(origin, f"No existe {zip_rel_path}: no se larga la Fase B")
+            return
+        if held and self == request.fetch_build_id:
+            if request._is_killed(held):
+                held.write({"local_state": "done", "local_result": "killed"})
+                self._log(FASE_B_LOG, f"La Fase B {held.id} se mató desde runbot: no se larga")
+                return
+            held.local_state = "pending"
+            fase_b, done = held, "largada"
+        else:
+            held._skip()
+            # Like a Rebuild: the Fase B it replaces no longer counts in the result of the origin build.
+            request.fase_b_build_id.orphan_result = True
+            try:
+                with self.env.cr.savepoint():
+                    fase_b = origin._odoo_create_fase_b(self, held=False)
+            except Exception as e:
+                self._odoo_fase_b_failed(origin, str(e))
+                return
+            request.fase_b_build_id = fase_b
+            done = "creada"
+        self._log(
+            FASE_B_LOG,
+            "Fase B %s: build [%s](%s), restaura %s-upgraded.zip de este build",
+            done,
+            fase_b.id,
+            fase_b.build_url,
+            self.dest,
+            log_type="markdown",
+        )
+
+    def _odoo_fase_b_failed(self, origin, message):
+        if origin.parent_id:
+            self._log(FASE_B_LOG, message, level="ERROR")
             self._kill(result="ko")
         else:
-            pparams = parent.params_id
-            config_data = dict(pparams.config_data or {})
-            config_data["dump_build_id"] = self.id
-            child = self._add_child(
+            self._log(FASE_B_LOG, f"Nightly: {message}")
+
+    def _odoo_create_fase_b(self, fetch, held):
+        """Create the Fase B of the chain of this origin build, as its child, on the zip of ``fetch``
+        (config_data dump_build_id). In a PR, with the stack of the orchestrator, the parent of this build. In the
+        nightly, an orphan on the target version with the head of each branch. Raise ValueError if a piece is
+        missing."""
+        self.ensure_one()
+        fase_b_config = self.env["runbot.build.config"].search([("name", "=", FASE_B_CONFIG)], limit=1)
+        state = HELD_BUILD if held else ANY_HOST
+        if self.parent_id:
+            if not fase_b_config:
+                raise ValueError(f"No existe la config {FASE_B_CONFIG}")
+            pparams = self.parent_id.params_id
+            return self._add_child(
                 {
                     "config_id": fase_b_config.id,
                     "version_id": pparams.version_id.id,
                     "dockerfile_id": pparams.dockerfile_id.id,
-                    "config_data": config_data,
+                    "config_data": {**(pparams.config_data or {}), "dump_build_id": fetch.id},
                     "commit_link_ids": [(6, 0, pparams.commit_link_ids.ids)],
+                    **state,
                 },
-                description=f"Fase B sobre el zip de la Fase A {self.id} (siembra del PR)",
+                description=f"Fase B sobre el zip de la Fase A {fetch.id} (siembra del PR)",
             )
-            self._log(
-                func,
-                "Fase B creada: build [%s](%s), restaura %s-upgraded.zip de este build",
-                child.id,
-                child.build_url,
-                self.dest,
-                log_type="markdown",
+        params = self.params_id
+        target_name = "%d.0" % (int(float(params.version_id.name)) + 1)
+        version = self.env["runbot.version"].search([("name", "=", target_name)], limit=1)
+        trigger_b = self.env["runbot.trigger"].search(
+            [("project_id", "=", params.project_id.id), ("name", "=", f"[{target_name}] Saas Upgrade")], limit=1
+        )
+        bundle_dst = self.env["runbot.bundle"].search(
+            [("project_id", "=", params.project_id.id), ("name", "=", target_name), ("is_base", "=", True)], limit=1
+        )
+        repos_b = trigger_b.repo_ids | trigger_b.dependency_ids
+        batch_dst = self.env["runbot.batch"]
+        if bundle_dst and repos_b:
+            candidates = self.env["runbot.batch"].search(
+                [("bundle_id", "=", bundle_dst.id), ("state", "=", "done")], order="id desc", limit=100
             )
-
-    def _spawn_nightly_fase_b(self, fase_b_config, zip_rel_path):
-        func = "spawn-fase-b"
-        try:
-            params = self.params_id
-            target_name = "%d.0" % (int(float(params.version_id.name)) + 1)
-            version = self.env["runbot.version"].search([("name", "=", target_name)], limit=1)
-            trigger_b = self.env["runbot.trigger"].search(
-                [("project_id", "=", params.project_id.id), ("name", "=", f"[{target_name}] Saas Upgrade")], limit=1
+            for candidate in candidates:
+                if not (repos_b - candidate.commit_link_ids.mapped("commit_id.repo_id")):
+                    batch_dst = candidate
+                    break
+        if not (fase_b_config and version and trigger_b and batch_dst):
+            raise ValueError(
+                "no se crea Fase B en %s (config %s, version %s, trigger %s, batch %s)"
+                % (target_name, fase_b_config.id, version.id, trigger_b.id, batch_dst.id)
             )
-            bundle_dst = self.env["runbot.bundle"].search(
-                [("project_id", "=", params.project_id.id), ("name", "=", target_name), ("is_base", "=", True)], limit=1
-            )
-            repos_b = trigger_b.repo_ids | trigger_b.dependency_ids
-            batch_dst = self.env["runbot.batch"]
-            if bundle_dst and repos_b:
-                candidates = self.env["runbot.batch"].search(
-                    [("bundle_id", "=", bundle_dst.id), ("state", "=", "done")], order="id desc", limit=100
+        link_ids = []
+        fresh = 0
+        for link in batch_dst.commit_link_ids.filtered(lambda link: link.commit_id.repo_id in repos_b):
+            head = link.branch_id.head
+            if head and head != link.commit_id:
+                link = self.env["runbot.commit.link"].create(
+                    {"commit_id": head.id, "branch_id": link.branch_id.id, "match_type": link.match_type}
                 )
-                for candidate in candidates:
-                    if not (repos_b - candidate.commit_link_ids.mapped("commit_id.repo_id")):
-                        batch_dst = candidate
-                        break
-            if not (fase_b_config and version and trigger_b and batch_dst):
-                self._log(
-                    func,
-                    "Nightly: no se crea Fase B en %s (config %s, version %s, trigger %s, batch %s)"
-                    % (target_name, fase_b_config.id, version.id, trigger_b.id, batch_dst.id),
-                )
-                return
-            if not self._is_file(zip_rel_path):
-                self._log(func, f"Nightly: no existe {zip_rel_path}, no se crea Fase B")
-                return
-            link_ids = []
-            fresh = 0
-            for link in batch_dst.commit_link_ids.filtered(lambda link: link.commit_id.repo_id in repos_b):
-                head = link.branch_id.head
-                if head and head != link.commit_id:
-                    link = self.env["runbot.commit.link"].create(
-                        {"commit_id": head.id, "branch_id": link.branch_id.id, "match_type": link.match_type}
-                    )
-                    fresh += 1
-                link_ids.append(link.id)
-            child = self._add_child(
-                {
-                    "config_id": fase_b_config.id,
-                    "trigger_id": trigger_b.id,
-                    "version_id": version.id,
-                    "dockerfile_id": version.dockerfile_id.id,
-                    # Same keys as a PR's Fase B: db <dest>-upgrading, no pip install of requirements.
-                    "config_data": {"db_name": "upgrading", "skip_requirements": True, "dump_build_id": self.id},
-                    "commit_link_ids": [(6, 0, link_ids)],
-                },
-                orphan=True,
-                description=f"Fase B nocturna sobre el zip de la Fase A {self.id} ({target_name}, puntas de rama)",
-            )
-            self._log(
-                func,
-                "Nightly: Fase B creada: build [%s](%s) en %s, %s commits (%s movidos a la punta de su rama)",
-                child.id,
-                child.build_url,
-                target_name,
-                len(link_ids),
-                fresh,
-                log_type="markdown",
-            )
-        except Exception as e:
-            self._log(func, f"Nightly: no se pudo crear la Fase B: {e!r}")
+                fresh += 1
+            link_ids.append(link.id)
+        fase_b = self._add_child(
+            {
+                "config_id": fase_b_config.id,
+                "trigger_id": trigger_b.id,
+                "version_id": version.id,
+                "dockerfile_id": version.dockerfile_id.id,
+                # Same keys as a PR's Fase B: db <dest>-upgrading, no pip install of requirements.
+                "config_data": {"db_name": "upgrading", "skip_requirements": True, "dump_build_id": fetch.id},
+                "commit_link_ids": [(6, 0, link_ids)],
+                **state,
+            },
+            orphan=True,
+            description=f"Fase B nocturna sobre el zip de la Fase A {fetch.id} ({target_name}, puntas de rama)",
+        )
+        self._log(
+            FASE_B_LOG,
+            f"Nightly: Fase B {fase_b.id} en {target_name}, {len(link_ids)} commits ({fresh} movidos a la punta de su"
+            " rama)",
+        )
+        return fase_b
 
     def _restore_migration_docker_params(self, log_path):
         """docker_params of the restore-migration step, the first of the Fase B: restore the zip of the fetch build of

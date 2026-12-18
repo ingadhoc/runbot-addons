@@ -53,7 +53,7 @@ class TestOdooUpgradeRequest(UpgradeQueueCase):
         fetch = self._to_processing(request)
         self.assertEqual((fetch.local_state, fetch.host), ("waiting", False))
         self.assertNotIn(fetch, self._to_assign())
-        self.assertEqual(send.global_state, "waiting", "the chain has not ended")
+        self.assertEqual(origin.global_state, "waiting", "the chain has not ended")
         with self._odoo_answers({"result": {"status": "done"}}):
             self.Request._cron_process_queue()
         self.assertEqual(fetch.local_state, "pending")
@@ -166,6 +166,30 @@ class TestOdooUpgradeRequest(UpgradeQueueCase):
                 )
                 after.write({"state": "done", "end_date": fields.Datetime.now()})
 
+    def test_cron_skips_the_held_builds_nobody_will_let_go(self):
+        for case in ("send failed", "fetch failed"):
+            with self.subTest(case=case):
+                origin = self._root()
+                request = self._queue(origin)
+                held = request.send_build_id | self._held_child(origin) | self._held_child(origin)
+                send, fetch, fase_b = held
+                request.write({"fetch_build_id": fetch.id, "fase_b_build_id": fase_b.id})
+                origin.local_state = "done"
+                self.assertEqual(origin.global_state, "waiting", "a held build keeps its parent waiting")
+                self.Request._skip_dead_builds()
+                self.assertEqual(held.mapped("local_state"), ["waiting"] * 3, "a queued chain keeps waiting")
+                if case == "fetch failed":
+                    send.write({"local_state": "done"})
+                    fetch.write({"local_state": "done", "local_result": "ko"})
+                    held = fase_b
+                request._end("failed", case)
+                self.Request._cron_process_queue()
+                self.assertEqual(held.mapped("local_result"), ["skipped"] * len(held))
+                self.assertTrue(fase_b.orphan_result, "the build that failed gives the result")
+                # What the loop of the host does with its builds that did not end.
+                origin._update_globals()
+                self.assertEqual(origin.global_state, "done", "the origin build no longer waits for them")
+
     def test_dead_send_build_frees_the_queue(self):
         holder = self._queue(self._root())
         self.Request._cron_process_queue()
@@ -216,6 +240,16 @@ class TestOdooUpgradeRequest(UpgradeQueueCase):
                 self.assertEqual((request.state, after.state), ("cancelled", "sending"))
                 self.assertEqual((held.local_state, held.local_result), ("done", "killed"))
                 after.write({"state": "done", "end_date": fields.Datetime.now()})
+
+    def test_kill_of_the_held_fetch_build_cancels_a_queued_request(self):
+        request, after = self._queue(self._root()), self._queue(self._root())
+        send, fetch = request.send_build_id, self._held_child(request.origin_build_id)
+        request.fetch_build_id = fetch
+        request.origin_build_id.local_state = "done"
+        fetch._ask_kill()
+        self.Request._cron_process_queue()
+        self.assertEqual((request.state, after.state), ("cancelled", "sending"), "no turn for a base nobody fetches")
+        self.assertEqual((send | fetch).mapped("local_result"), ["killed", "killed"])
 
     def test_kill_while_the_cron_gives_the_turn_is_not_lost(self):
         request = self._queue(self._root())

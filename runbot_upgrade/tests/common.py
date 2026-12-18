@@ -61,7 +61,7 @@ class UpgradeQueueCase(RunbotCase):
                 "odoo_request_id": "4242",
                 "odoo_host": ODOO_HOST,
                 "odoo_token": ODOO_TOKEN,
-                "fetch_build_id": self._held_child(request.send_build_id).id,
+                "fetch_build_id": self._held_child(request.origin_build_id).id,
             }
         )
         return request.fetch_build_id
