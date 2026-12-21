@@ -198,17 +198,21 @@ class TestOdooUpgradeRequest(UpgradeQueueCase):
         self.assertEqual((fetch.local_state, fetch.local_result), ("done", "skipped"))
 
     def test_kill_above_a_held_build_cancels_its_request(self):
-        for killed in ("orchestrator", "origin", "send", "fetch"):
+        for killed in ("orchestrator", "origin", "send", "fetch", "send after sending"):
             with self.subTest(killed=killed):
                 orchestrator = self._root()
                 origin = orchestrator._add_child({})
                 request, after = self._queue(origin), self._queue(self._root())
                 held = request.send_build_id
-                if killed == "fetch":
+                if killed in ("fetch", "send after sending"):
                     held = self._to_processing(request)
                     request.send_build_id.local_state = "done"
                 (orchestrator | origin).write({"local_state": "done"})
-                build = {"orchestrator": orchestrator, "origin": origin}.get(killed, held)
+                build = {
+                    "orchestrator": orchestrator,
+                    "origin": origin,
+                    "send after sending": request.send_build_id,
+                }.get(killed, held)
                 build._ask_kill()
                 self.assertEqual(held.local_state, "waiting", "runbot leaves it")
                 with self._odoo_answers():
