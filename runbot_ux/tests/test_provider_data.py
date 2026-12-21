@@ -9,7 +9,18 @@ from odoo.tests import tagged
 
 _PROVIDER_DATA = {
     "auto_install": {"enabled": ["mod_on"], "disabled": ["mod_off"]},
-    "modules": {"categs_data": [{"name": "Categ"}], "modules_data": [{"name": "mod_on", "support_type": "supported"}]},
+    "modules": {
+        "categs_data": [{"name": "Categ"}, {"name": "Other categ"}],
+        "modules_data": [
+            {"name": "mod_on", "adhoc_category_name": "Categ", "support_type": "supported"},
+            {"name": "p13n_other", "adhoc_category_name": "Other categ", "support_type": "supported"},
+        ],
+    },
+}
+# Only mod_on is in the build
+_BUILD_MODULES_DATA = {
+    "categs_data": [{"name": "Categ"}],
+    "modules_data": [{"name": "mod_on", "adhoc_category_name": "Categ", "support_type": "supported"}],
 }
 
 
@@ -22,6 +33,8 @@ class TestProviderData(RunbotCase):
         self.tmp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp_dir.cleanup)
         super().setUp()
+        # RunbotCase makes os.path.exists always true; the data file is written only if missing
+        self.stop_patcher("file_exist")
         params = self.env["ir.config_parameter"].sudo()
         params.set_param("runbot_ux.provider_url", "https://provider.example.com")
         params.set_param("runbot_ux.provider_token", "token")
@@ -31,6 +44,13 @@ class TestProviderData(RunbotCase):
             rc_file.write("[options]\nlog_handler = :INFO\n")
         self.startPatcher(
             patch.object(type(self.build), "_path", lambda build, *p: os.path.join(self.tmp_dir.name, *p))
+        )
+        self.startPatcher(
+            patch.object(
+                type(self.build),
+                "_list_available_modules",
+                lambda build: iter([(None, "", "mod_on", "__manifest__.py")]),
+            )
         )
 
     def _sync(self, response):
@@ -44,7 +64,7 @@ class TestProviderData(RunbotCase):
             self.assertEqual(version.modules_auto_install_enabled, "mod_on")
             self.assertEqual(json.loads(version.adhoc_modules_data), _PROVIDER_DATA["modules"])
 
-        with self.subTest("the build gets the lists and the path of the data file in its .odoorc"):
+        with self.subTest("the build gets the lists and the data of its own modules only"):
             self.build._inject_provider_config()
             parser = configparser.RawConfigParser()
             parser.read(self.rc_path)
@@ -56,7 +76,7 @@ class TestProviderData(RunbotCase):
                 parser.get("saas_client_adhoc", "modules_data_file"), "/data/build/adhoc_modules_data.json"
             )
             with open(os.path.join(self.tmp_dir.name, "adhoc_modules_data.json")) as data_file:
-                self.assertEqual(json.load(data_file), _PROVIDER_DATA["modules"])
+                self.assertEqual(json.load(data_file), _BUILD_MODULES_DATA)
 
         for label, payload, message in (
             ("rejects the token", {"result": {"error": "Unauthorized"}}, "Unauthorized"),

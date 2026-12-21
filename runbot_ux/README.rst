@@ -20,9 +20,11 @@ Características
   ``adhoc.module.module`` en el provider. Un cron diario sincroniza las listas
   por versión y se inyectan en el ``.odoorc`` de cada build.
 - **Datos de módulos por versión**: el mismo cron trae del provider el tipo de
-  soporte, la categoría y las líneas extra de cada módulo. Cada build los recibe
-  en ``adhoc_modules_data.json`` y ``saas_client_adhoc`` los aplica como en una
-  base cliente, así un build no muestra todo como «no soportado».
+  soporte, la categoría y las líneas extra de cada módulo. Cada build recibe
+  solo los de sus propios módulos en ``adhoc_modules_data.json``, para no
+  publicar nombres de módulos que no tiene (como las personalizaciones de cada
+  cliente), y ``saas_client_adhoc`` los aplica como en una base cliente, así un
+  build no muestra todo como «no soportado».
 - **Código en builds vivos solo desde IPs de confianza**: nginx bloquea crear o
   editar acciones de servidor, crons, automatizaciones y campos, e importar
   módulos, salvo desde las IPs del parámetro ``runbot_ux.trusted_ips``. Un

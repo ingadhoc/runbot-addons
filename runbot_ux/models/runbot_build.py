@@ -1,6 +1,7 @@
 import ast
 import configparser
 import fnmatch
+import json
 import os
 from collections import deque
 
@@ -303,8 +304,11 @@ class RunbotBuild(models.Model):
                 )
             values += [(section, key_enabled, enabled), (section, key_disabled, disabled)]
         if version.adhoc_modules_data:
-            with open(self._path("adhoc_modules_data.json"), "w") as data_file:
-                data_file.write(version.adhoc_modules_data)
+            data_path = self._path("adhoc_modules_data.json")
+            # The modules of a build do not change between steps, so the file is written once
+            if not os.path.exists(data_path):
+                with open(data_path, "w") as data_file:
+                    json.dump(self._get_adhoc_modules_data(), data_file)
             # The build dir is mounted on /data/build in the container.
             values.append(("saas_client_adhoc", "modules_data_file", "/data/build/adhoc_modules_data.json"))
         if not values:
@@ -320,6 +324,22 @@ class RunbotBuild(models.Model):
             parser.set(section, key, value)
         with open(rc_path, "w") as rc_file:
             parser.write(rc_file)
+
+    def _get_adhoc_modules_data(self):
+        """Modules data of the version, only for the modules of this build.
+
+        Builds can be public, so they do not get the names of modules they do
+        not have (e.g. the personalizations of each client).
+        """
+        self.ensure_one()
+        available = {module for _commit, _path, module, _manifest in self._list_available_modules()}
+        data = json.loads(self.params_id.version_id.adhoc_modules_data)
+        modules_data = [module for module in data.get("modules_data", []) if module.get("name") in available]
+        categs = {module.get("adhoc_category_name") for module in modules_data}
+        return {
+            "categs_data": [categ for categ in data.get("categs_data", []) if categ.get("name") in categs],
+            "modules_data": modules_data,
+        }
 
     # --- license check -----------------------------------------------------
 
