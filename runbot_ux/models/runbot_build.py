@@ -265,49 +265,59 @@ class RunbotBuild(models.Model):
         (family - children).write({"gc_delay": -days_main - 1})
         children.write({"gc_delay": -days_child - 1})
 
-    # --- auto-install policy -----------------------------------------------
+    # --- provider data ----------------------------------------------------
 
     def _docker_run(self, *args, **kwargs):
         res = super()._docker_run(*args, **kwargs)
-        # The base method has just written .odoorc; inject the auto-install
-        # policy so the build honors the same modules as client bases.
-        self._inject_auto_install_config()
+        # The base method has just written .odoorc; inject the provider data
+        # so the build behaves like client bases.
+        self._inject_provider_config()
         return res
 
-    def _inject_auto_install_config(self):
-        """Write the version's auto-install lists into the build's .odoorc.
+    def _inject_provider_config(self):
+        """Write the version's provider data into the build's .odoorc.
 
-        Key names differ by version: 19.0+ uses the [module_change_auto_install]
-        section, 18.0 and older use the flat [options] keys. Both are read by the
-        saas_client patch.
+        * The auto-install lists. Key names differ by version: 19.0+ uses the
+          [module_change_auto_install] section, 18.0 and older use the flat
+          [options] keys. Both are read by the saas_client patch.
+        * The path of a file with the modules data, which saas_client_adhoc
+          applies as it does with the data of the provider on client bases.
         """
         self.ensure_one()
         version = self.params_id.version_id
-        enabled = version.modules_auto_install_enabled or ""
-        disabled = version.modules_auto_install_disabled or ""
-        if not enabled and not disabled:
-            return  # nothing to inject (e.g. master, which has no policy)
-
-        if version.name >= "19.0":
-            section, key_enabled, key_disabled = "module_change_auto_install", "modules_enabled", "modules_disabled"
-        else:
-            section, key_enabled, key_disabled = (
-                "options",
-                "modules_auto_install_enabled",
-                "modules_auto_install_disabled",
-            )
-
         rc_path = self._path(".odoorc")
         if not os.path.exists(rc_path):
             return
+
+        values = []
+        enabled = version.modules_auto_install_enabled or ""
+        disabled = version.modules_auto_install_disabled or ""
+        if enabled or disabled:
+            if version.name >= "19.0":
+                section, key_enabled, key_disabled = "module_change_auto_install", "modules_enabled", "modules_disabled"
+            else:
+                section, key_enabled, key_disabled = (
+                    "options",
+                    "modules_auto_install_enabled",
+                    "modules_auto_install_disabled",
+                )
+            values += [(section, key_enabled, enabled), (section, key_disabled, disabled)]
+        if version.adhoc_modules_data:
+            with open(self._path("adhoc_modules_data.json"), "w") as data_file:
+                data_file.write(version.adhoc_modules_data)
+            # The build dir is mounted on /data/build in the container.
+            values.append(("saas_client_adhoc", "modules_data_file", "/data/build/adhoc_modules_data.json"))
+        if not values:
+            return  # nothing to inject (e.g. master, which has no provider data)
+
         # RawConfigParser: no %-interpolation, so existing values (e.g. log
         # formats) with '%' don't blow up on read.
         parser = configparser.RawConfigParser()
         parser.read(rc_path)
-        if not parser.has_section(section):
-            parser.add_section(section)
-        parser.set(section, key_enabled, enabled)
-        parser.set(section, key_disabled, disabled)
+        for section, key, value in values:
+            if not parser.has_section(section):
+                parser.add_section(section)
+            parser.set(section, key, value)
         with open(rc_path, "w") as rc_file:
             parser.write(rc_file)
 

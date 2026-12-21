@@ -19,6 +19,10 @@ Características
   mismos módulos que las bases cliente, según ``force_auto_install`` de
   ``adhoc.module.module`` en el provider. Un cron diario sincroniza las listas
   por versión y se inyectan en el ``.odoorc`` de cada build.
+- **Datos de módulos por versión**: el mismo cron trae del provider el tipo de
+  soporte, la categoría y las líneas extra de cada módulo. Cada build los recibe
+  en ``adhoc_modules_data.json`` y ``saas_client_adhoc`` los aplica como en una
+  base cliente, así un build no muestra todo como «no soportado».
 - **Código en builds vivos solo desde IPs de confianza**: nginx bloquea crear o
   editar acciones de servidor, crons, automatizaciones y campos, e importar
   módulos, salvo desde las IPs del parámetro ``runbot_ux.trusted_ips``. Un
@@ -42,11 +46,12 @@ Características
 Configuración
 =============
 
-La feature de auto-instalación requiere:
+La auto-instalación y los datos de módulos requieren:
 
-- **Endpoint del provider**: ``/saas_provider/get_runbot_auto_install_data`` en
-  ``saas_provider_adhoc`` (devuelve, por versión, las listas derivadas de
-  ``force_auto_install``).
+- **Endpoint del provider** en ``saas_provider_adhoc``:
+  ``/saas_provider/get_runbot_data``. Devuelve, por versión, las listas de
+  auto-instalación derivadas de ``force_auto_install`` y los mismos datos de
+  módulos que recibe una base cliente.
 - **System parameters** en el runbot:
 
   - ``runbot_ux.provider_url``: URL base del provider.
@@ -71,6 +76,9 @@ Uso
   ``adhoc.module.module`` (provider); el cron diario trae las listas y cada build
   las aplica automáticamente. Las listas sincronizadas se ven en la lista de
   *Versions* (columnas opcionales).
+- **Datos de módulos**: se cargan en ``adhoc.module.module`` (provider). En el
+  build los aplica el cron *Contract Update Adhoc Modules* de
+  ``saas_client_adhoc``, que tiene que estar activo.
 - **Chequeo de licencias**: sumar el step ``license-check`` a la config del
   build, y marcar *Private* en el formulario de cada repo privado. Se marca a
   mano: si un repo cambia de visibilidad en GitHub, hay que cambiarlo ahí.
