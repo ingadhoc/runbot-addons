@@ -58,9 +58,13 @@ class TestProviderData(RunbotCase):
             with open(os.path.join(self.tmp_dir.name, "adhoc_modules_data.json")) as data_file:
                 self.assertEqual(json.load(data_file), _PROVIDER_DATA["modules"])
 
-        with self.subTest("if the provider fails, the version keeps the last data"):
-            with self.assertLogs("odoo.addons.runbot_ux.models.runbot_version", "WARNING") as logs:
-                self._sync(MagicMock(json=lambda: {"result": {"error": "Unauthorized"}}))
-            self.assertIn("Unauthorized", logs.output[0])
-            self.assertEqual(version.modules_auto_install_enabled, "mod_on")
-            self.assertEqual(json.loads(version.adhoc_modules_data), _PROVIDER_DATA["modules"])
+        for label, payload, message in (
+            ("rejects the token", {"result": {"error": "Unauthorized"}}, "Unauthorized"),
+            ("has an internal error", {"error": {"message": "Odoo Server Error"}}, "Odoo Server Error"),
+        ):
+            with self.subTest(f"if the provider {label}, the version keeps the last data"):
+                with self.assertLogs("odoo.addons.runbot_ux.models.runbot_version", "WARNING") as logs:
+                    self._sync(MagicMock(json=lambda payload=payload: payload))
+                self.assertIn(message, logs.output[0])
+                self.assertEqual(version.modules_auto_install_enabled, "mod_on")
+                self.assertEqual(json.loads(version.adhoc_modules_data), _PROVIDER_DATA["modules"])

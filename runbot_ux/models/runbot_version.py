@@ -24,6 +24,7 @@ class RunbotVersion(models.Model):
     )
     adhoc_modules_data = fields.Text(
         readonly=True,
+        prefetch=False,
         help="JSON with the data of each module (support type, category, extra lines) for this "
         "version. Synced daily from the provider (adhoc.module.module) and written into each "
         "build so builds match client bases.",
@@ -61,7 +62,10 @@ class RunbotVersion(models.Model):
                 timeout=30,
             )
             response.raise_for_status()
-            result = response.json().get("result") or {}
+            payload = response.json()
+            if "result" not in payload:
+                raise ValueError(payload.get("error") or "no result in the response")
+            result = payload["result"]
             if result.get("error"):
                 raise ValueError(result["error"])
         except Exception as e:
