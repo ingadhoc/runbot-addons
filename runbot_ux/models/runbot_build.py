@@ -1,6 +1,7 @@
 import ast
 import configparser
 import fnmatch
+import json
 import os
 from collections import deque
 
@@ -265,51 +266,80 @@ class RunbotBuild(models.Model):
         (family - children).write({"gc_delay": -days_main - 1})
         children.write({"gc_delay": -days_child - 1})
 
-    # --- auto-install policy -----------------------------------------------
+    # --- provider data ----------------------------------------------------
 
     def _docker_run(self, *args, **kwargs):
         res = super()._docker_run(*args, **kwargs)
-        # The base method has just written .odoorc; inject the auto-install
-        # policy so the build honors the same modules as client bases.
-        self._inject_auto_install_config()
+        # The base method has just written .odoorc; inject the provider data
+        # so the build behaves like client bases.
+        self._inject_provider_config()
         return res
 
-    def _inject_auto_install_config(self):
-        """Write the version's auto-install lists into the build's .odoorc.
+    def _inject_provider_config(self):
+        """Write the version's provider data into the build's .odoorc.
 
-        Key names differ by version: 19.0+ uses the [module_change_auto_install]
-        section, 18.0 and older use the flat [options] keys. Both are read by the
-        saas_client patch.
+        * The auto-install lists. Key names differ by version: 19.0+ uses the
+          [module_change_auto_install] section, 18.0 and older use the flat
+          [options] keys. Both are read by the saas_client patch.
+        * The path of a file with the modules data, which saas_client_adhoc
+          applies as it does with the data of the provider on client bases.
         """
         self.ensure_one()
         version = self.params_id.version_id
-        enabled = version.modules_auto_install_enabled or ""
-        disabled = version.modules_auto_install_disabled or ""
-        if not enabled and not disabled:
-            return  # nothing to inject (e.g. master, which has no policy)
-
-        if version.name >= "19.0":
-            section, key_enabled, key_disabled = "module_change_auto_install", "modules_enabled", "modules_disabled"
-        else:
-            section, key_enabled, key_disabled = (
-                "options",
-                "modules_auto_install_enabled",
-                "modules_auto_install_disabled",
-            )
-
         rc_path = self._path(".odoorc")
         if not os.path.exists(rc_path):
             return
+
+        values = []
+        enabled = version.modules_auto_install_enabled or ""
+        disabled = version.modules_auto_install_disabled or ""
+        if enabled or disabled:
+            if version.name >= "19.0":
+                section, key_enabled, key_disabled = "module_change_auto_install", "modules_enabled", "modules_disabled"
+            else:
+                section, key_enabled, key_disabled = (
+                    "options",
+                    "modules_auto_install_enabled",
+                    "modules_auto_install_disabled",
+                )
+            values += [(section, key_enabled, enabled), (section, key_disabled, disabled)]
+        if version.adhoc_modules_data:
+            data_path = self._path("adhoc_modules_data.json")
+            # The modules of a build do not change between steps, so the file is written once
+            if not os.path.exists(data_path):
+                with open(data_path, "w") as data_file:
+                    json.dump(self._get_adhoc_modules_data(), data_file)
+            # The build dir is mounted on /data/build in the container.
+            values.append(("saas_client_adhoc", "modules_data_file", "/data/build/adhoc_modules_data.json"))
+        if not values:
+            return  # nothing to inject (e.g. master, which has no provider data)
+
         # RawConfigParser: no %-interpolation, so existing values (e.g. log
         # formats) with '%' don't blow up on read.
         parser = configparser.RawConfigParser()
         parser.read(rc_path)
-        if not parser.has_section(section):
-            parser.add_section(section)
-        parser.set(section, key_enabled, enabled)
-        parser.set(section, key_disabled, disabled)
+        for section, key, value in values:
+            if not parser.has_section(section):
+                parser.add_section(section)
+            parser.set(section, key, value)
         with open(rc_path, "w") as rc_file:
             parser.write(rc_file)
+
+    def _get_adhoc_modules_data(self):
+        """Modules data of the version, only for the modules of this build.
+
+        Builds can be public, so they do not get the names of modules they do
+        not have (e.g. the personalizations of each client).
+        """
+        self.ensure_one()
+        available = {module for _commit, _path, module, _manifest in self._list_available_modules()}
+        data = json.loads(self.params_id.version_id.adhoc_modules_data)
+        modules_data = [module for module in data.get("modules_data", []) if module.get("name") in available]
+        categs = {module.get("adhoc_category_name") for module in modules_data}
+        return {
+            "categs_data": [categ for categ in data.get("categs_data", []) if categ.get("name") in categs],
+            "modules_data": modules_data,
+        }
 
     # --- license check -----------------------------------------------------
 

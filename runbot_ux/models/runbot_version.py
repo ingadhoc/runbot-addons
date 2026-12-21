@@ -1,3 +1,4 @@
+import json
 import logging
 
 import requests
@@ -21,36 +22,53 @@ class RunbotVersion(models.Model):
         "Synced daily from the provider (adhoc.module.module) and injected into "
         "each build's odoorc so builds match client bases.",
     )
+    adhoc_modules_data = fields.Text(
+        readonly=True,
+        prefetch=False,
+        help="JSON with the data of each module (support type, category, extra lines) for this "
+        "version. Synced daily from the provider (adhoc.module.module) and written into each "
+        "build so builds match client bases.",
+    )
 
-    def _cron_fetch_auto_install_data(self):
-        """Sync each version's auto-install policy from the provider. On error the
-        previous value is kept."""
+    def _cron_sync_provider_data(self):
+        """Sync each version's auto-install policy and modules data from the
+        provider. On error the previous value is kept."""
         provider_url = self.env["ir.config_parameter"].get_param("runbot_ux.provider_url")
         token = self.env["ir.config_parameter"].get_param("runbot_ux.provider_token")
         if not provider_url or not token:
-            _logger.warning("runbot_ux: provider_url/token not configured; skipping auto-install sync")
+            _logger.warning("runbot_ux: provider_url/token not configured; skipping provider sync")
             return
 
-        endpoint = provider_url.rstrip("/") + "/saas_provider/get_runbot_auto_install_data"
         for version in self.search([("name", "!=", "master")]):
-            try:
-                response = requests.post(
-                    endpoint,
-                    json={"jsonrpc": "2.0", "method": "call", "params": {"major_version": version.name}},
-                    headers={"token": token},
-                    timeout=30,
+            result = version._post_to_provider(provider_url, token)
+            if result is not None:
+                auto_install = result.get("auto_install", {})
+                version.write(
+                    {
+                        "modules_auto_install_enabled": ",".join(auto_install.get("enabled", [])),
+                        "modules_auto_install_disabled": ",".join(auto_install.get("disabled", [])),
+                        "adhoc_modules_data": json.dumps(result.get("modules", {})),
+                    }
                 )
-                response.raise_for_status()
-                result = response.json().get("result") or {}
-                if result.get("error"):
-                    raise ValueError(result["error"])
-            except Exception as e:
-                _logger.warning("runbot_ux: could not sync auto-install data for %s: %s", version.name, e)
-                continue  # keep last known good value
 
-            version.write(
-                {
-                    "modules_auto_install_enabled": ",".join(result.get("enabled", [])),
-                    "modules_auto_install_disabled": ",".join(result.get("disabled", [])),
-                }
+    def _post_to_provider(self, provider_url, token):
+        """Return the provider data for this version, or None on error."""
+        self.ensure_one()
+        try:
+            response = requests.post(
+                provider_url.rstrip("/") + "/saas_provider/get_runbot_data",
+                json={"jsonrpc": "2.0", "method": "call", "params": {"major_version": self.name}},
+                headers={"token": token},
+                timeout=30,
             )
+            response.raise_for_status()
+            payload = response.json()
+            if "result" not in payload:
+                raise ValueError(payload.get("error") or "no result in the response")
+            result = payload["result"]
+            if result.get("error"):
+                raise ValueError(result["error"])
+        except Exception as e:
+            _logger.warning("runbot_ux: could not sync provider data for %s: %s", self.name, e)
+            return None
+        return result
