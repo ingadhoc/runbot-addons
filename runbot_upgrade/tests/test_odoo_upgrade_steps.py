@@ -252,6 +252,32 @@ class TestOdooUpgradeSteps(OdooStepsCase):
         self.assertTrue(request.end_date)
         self.assertGreater(self._cron_woken(), triggers, "the next request gets the turn")
 
+    def test_fetch_step_brings_the_origin_zip_only_in_the_nightly(self):
+        request = self._sent()
+        request.state = "fetching"
+        fetch = request.fetch_build_id
+        origin = request.origin_build_id
+        self.assertNotIn("-origin.zip", fetch._odoo_fetch_docker_params("fetch.txt")["cmd"].cmd[0])
+        self.trigger_server.name = NIGHTLY_TRIGGER
+        origin.params_id = origin.params_id.copy({"trigger_id": self.trigger_server.id})
+        line = (
+            f"-O /data/build/logs/{fetch.dest}-origin.zip {origin._http_log_url()}{origin.dest}-origin.zip"
+            f" || {{ rm -f /data/build/logs/{fetch.dest}-origin.zip;"
+        )
+        script = fetch._odoo_fetch_docker_params("fetch.txt")["cmd"].cmd[0]
+        self.assertIn(line, script)
+        # A dead host must not hold the turn of upgrade.odoo.com.
+        self.assertIn("wget -nv --timeout=60 --tries=3 ", script)
+        # A Rebuild that reuses the upgraded database uploads the pair too.
+        request.state = "done"
+        fetch.local_state = "done"
+        rebuild = fetch._rebuild()
+        rebuild.write({"host": HOST, "local_state": "testing"})
+        self.assertIn(
+            f"{origin._http_log_url()}{origin.dest}-origin.zip",
+            rebuild._odoo_fetch_docker_params("fetch.txt")["cmd"].cmd[0],
+        )
+
     def test_fetch_step_explains_why_there_is_no_dump(self):
         request = self._sent()
         request.state = "fetching"
