@@ -53,8 +53,10 @@ class TestUploadDumpToRelease(RunbotCase):
         self.stop_patcher("file_exist")
         self.stop_patcher("isfile")
         os.makedirs(os.path.dirname(self.zip_path))
-        with open(self.zip_path, "wb") as dump:
-            dump.write(b"zip")
+        self.origin_zip_path = self.build._path("logs", f"{self.build.dest}-origin.zip")
+        for path in (self.zip_path, self.origin_zip_path):
+            with open(path, "wb") as dump:
+                dump.write(b"zip")
 
     def _upload(self, *responses):
         """Run the upload against GitHub answering ``responses`` in order; return the calls."""
@@ -74,31 +76,61 @@ class TestUploadDumpToRelease(RunbotCase):
         return calls
 
     def test_replaces_the_dumps_of_earlier_builds_only(self):
-        calls = self._upload(
-            _response(
-                200,
-                _release(
-                    [
-                        {"id": 70, "name": "base-20.0-1.zip"},
-                        {"id": 71, "name": "notes.txt"},
-                        {"id": 72, "name": "base-20.0-1.zip.bak"},
-                    ]
-                ),
-            ),
-            _response(201),
-            _response(204),
+        release = _release(
+            [
+                {"id": 70, "name": "base-20.0-1.zip"},
+                {"id": 71, "name": "notes.txt"},
+                {"id": 72, "name": "base-20.0-1.zip.bak"},
+                {"id": 73, "name": "base-20.0-1-origin.zip"},
+            ]
         )
+        one_dump = [_response(200, release), _response(201), _response(204)]
+        calls = self._upload(*one_dump, *one_dump)
         self.assertTrue(self.result)
         self.assertEqual(
             [(method, url) for method, url, _kwargs in calls],
-            [("GET", f"{API}/releases/tags/base-20.0"), ("POST", UPLOAD), ("DELETE", f"{API}/releases/assets/70")],
+            [
+                ("GET", f"{API}/releases/tags/base-20.0"),
+                ("POST", UPLOAD),
+                ("DELETE", f"{API}/releases/assets/70"),
+                ("GET", f"{API}/releases/tags/base-20.0"),
+                ("POST", UPLOAD),
+                ("DELETE", f"{API}/releases/assets/73"),
+            ],
         )
-        upload = calls[1][2]
-        self.assertEqual(upload["params"], {"name": f"base-20.0-{self.build.id}.zip"})
-        self.assertEqual(upload["headers"], {"Content-Type": "application/zip"})
+        uploads = [
+            (kwargs["params"]["name"], kwargs["data"].name) for method, _url, kwargs in calls if method == "POST"
+        ]
+        self.assertEqual(
+            uploads,
+            [
+                (f"base-20.0-{self.build.id}.zip", self.zip_path),
+                (f"base-20.0-{self.build.id}-origin.zip", self.origin_zip_path),
+            ],
+        )
+        self.assertEqual(calls[1][2]["headers"], {"Content-Type": "application/zip"})
+
+    def test_missing_origin_dump_keeps_the_upgraded_one_and_the_build_green(self):
+        os.remove(self.origin_zip_path)
+        release = _release([{"id": 73, "name": "base-20.0-1-origin.zip"}])
+        calls = self._upload(_response(200, release), _response(201), _response(200, release))
+        self.assertFalse(self.result)
+        self.assertEqual([method for method, _url, _kwargs in calls], ["GET", "POST", "GET"])
+        self.assertTrue(any(m.startswith("Dump uploaded") for m in self.messages))
+        # The prefix that notify-nightly-ko looks for.
+        self.assertTrue(
+            any(m.startswith(f"Could not upload base-20.0-{self.build.id}-origin.zip") for m in self.messages)
+        )
+        self.assertEqual((self.build.local_result, set(self.build.log_ids.mapped("level"))), ("ok", {"INFO"}))
 
     def test_creates_the_release_when_missing(self):
-        calls = self._upload(_response(404), _response(201, _release([])), _response(201))
+        calls = self._upload(
+            _response(404),
+            _response(201, _release([])),
+            _response(201),
+            _response(200, _release([])),
+            _response(201),
+        )
         self.assertTrue(self.result)
         self.assertEqual(calls[1][:2], ("POST", f"{API}/releases"))
         self.assertEqual(calls[1][2]["json"], {"tag_name": "base-20.0", "name": "base-20.0", "prerelease": True})
@@ -111,7 +143,8 @@ class TestUploadDumpToRelease(RunbotCase):
             _response(403, {"message": f"{'x' * 250} Resource not accessible by {TOKEN}"}),
         )
         self.assertFalse(self.result)
-        self.assertNotIn("DELETE", [method for method, _url, _kwargs in calls])
+        # The origin dump is not uploaded either: the release keeps the earlier pair.
+        self.assertEqual([method for method, _url, _kwargs in calls], ["GET", "POST"])
         self.assertEqual(self.build.local_result, "ok")
         self.assertEqual(set(self.build.log_ids.mapped("level")), {"INFO"})
         self.assertTrue(any("Contents: write" in m and "***" in m for m in self.messages), self.messages)
@@ -123,6 +156,8 @@ class TestUploadDumpToRelease(RunbotCase):
             _response(201),
             _response(404),
             _response(204),
+            _response(200, _release([])),
+            _response(201),
         )
         self.assertTrue(self.result)
         # One failed delete does not stop the others.

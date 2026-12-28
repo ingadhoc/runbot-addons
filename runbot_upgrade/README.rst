@@ -16,9 +16,12 @@ La prueba de una actualización tiene dos fases:
 Características
 ===============
 
-- **Base migrada en un release de GitHub**: el step ``upload-dump-release`` sube
-  la base migrada de la nightly al release ``base-<versión destino>`` de
-  ``ingadhoc/odoo-upgrade`` y borra los dumps de builds anteriores. Corre en el
+- **Bases en un release de GitHub**: el step ``upload-dump-release`` sube al
+  release ``base-<versión destino>`` de ``ingadhoc/odoo-upgrade`` las dos bases de
+  la nightly y borra las de builds anteriores: la migrada
+  (``base-<versión>-<build>.zip``) y la que se mandó a upgrade.odoo.com
+  (``base-<versión>-<build>-origin.zip``), en la versión de origen. Son de la misma
+  corrida si coincide el número de build. Corre en el
   build de bajada y sube solo si la cadena es de la nightly
   (``Base Pre Upgrade``). Si algo falla, lo anota en el log del build sin cambiar
   su resultado.

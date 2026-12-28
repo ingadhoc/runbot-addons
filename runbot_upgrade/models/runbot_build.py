@@ -14,6 +14,8 @@ API_TIMEOUT = 30
 CURL_TIMEOUTS = "--connect-timeout 30 --max-time 120"
 # The upgrade log can be long: cut only when no data arrives, like the client of upgrade.odoo.com.
 CURL_DOWNLOAD_TIMEOUTS = "--connect-timeout 30 --speed-limit 1 --speed-time 60"
+# The origin zip is optional and the fetch build holds the turn: by default wget retries a dead host for hours.
+WGET_ORIGIN_TIMEOUTS = "--timeout=60 --tries=3"
 # The step runs inside the builder loop: no other build of the host moves while it uploads.
 UPLOAD_TIMEOUT = 120
 DUMP_RELEASE_REPO = "ingadhoc/odoo-upgrade"
@@ -50,8 +52,9 @@ class RunbotBuild(models.Model):
     _inherit = "runbot.build"
 
     def _upload_dump_to_release(self):
-        """Upload logs/<dest>-upgraded.zip of a green fetch build to the GitHub release base-<target version> of
-        DUMP_RELEASE_REPO, creating the release if needed, and delete the dumps of earlier builds.
+        """Upload the two dumps of a green fetch build to the GitHub release base-<target version> of
+        DUMP_RELEASE_REPO, creating the release if needed, and delete the dumps of earlier builds: the upgraded
+        database, <tag>-<build id>.zip, and the one that went to upgrade.odoo.com, <tag>-<build id>-origin.zip.
 
         Called by the upload-dump-release step. It never raises and logs at INFO level:
         a WARNING would turn the build to warn, and Fase B only takes green builds.
@@ -85,9 +88,20 @@ class RunbotBuild(models.Model):
             self._log(func, f"Nothing uploaded: no remote of {DUMP_RELEASE_REPO} has a token")
             return False
 
+        # The origin dump goes second: if the upgraded one fails, the earlier pair stays. If only the origin one fails,
+        # the build ids in the names tell that they are not a pair.
+        return self._upload_release_asset(remote, tag, zip_path) and self._upload_release_asset(
+            remote, tag, self._path("logs", f"{self.dest}-origin.zip"), "-origin"
+        )
+
+    def _upload_release_asset(self, remote, tag, zip_path, suffix=""):
+        """Upload ``zip_path`` to the release ``tag`` as <tag>-<build id><suffix>.zip and delete the assets of earlier
+        builds with the same suffix. It never raises: notify-nightly-ko looks for its "Could not" messages."""
+        self.ensure_one()
+        func = "upload_dump_to_release"
         session = make_github_session(remote.token)
         api_url = f"https://api.{remote.repo_domain}/repos/{DUMP_RELEASE_REPO}"
-        asset_name = f"{tag}-{self.id}.zip"
+        asset_name = f"{tag}-{self.id}{suffix}.zip"
         try:
             response = session.get(f"{api_url}/releases/tags/{tag}", timeout=API_TIMEOUT)
             if response.status_code == 404:
@@ -108,7 +122,7 @@ class RunbotBuild(models.Model):
                 )
             response.raise_for_status()
         except Exception as e:
-            message = f"Could not upload the dump to the release {tag} of {DUMP_RELEASE_REPO}: {e}"
+            message = f"Could not upload {asset_name} to the release {tag} of {DUMP_RELEASE_REPO}: {e}"
             response = getattr(e, "response", None)
             if response is not None:
                 # Hide the token before cutting: a cut token would no longer match.
@@ -124,7 +138,7 @@ class RunbotBuild(models.Model):
         # Earlier builds' dumps, and the empty one a failed upload can leave (GitHub 502). Other files stay.
         left, error = [], None
         for asset in release["assets"]:
-            if not re.fullmatch(rf"{re.escape(tag)}-\d+\.zip", asset["name"]):
+            if not re.fullmatch(rf"{re.escape(tag)}-\d+{re.escape(suffix)}\.zip", asset["name"]):
                 continue
             try:
                 session.delete(f"{api_url}/releases/assets/{asset['id']}", timeout=API_TIMEOUT).raise_for_status()
@@ -367,6 +381,18 @@ echo "upgrade request $REQUEST_ID submitted ok"
         """A Rebuild of the fetch build after the download reuses it: upgrade.odoo.com may have another request now."""
         return request.state == "done" and request.fetch_build_id and request.fetch_build_id != self
 
+    def _odoo_fetch_origin_script(self, request):
+        """Script line that brings the origin zip of the nightly, for upload-dump-release: the origin build may be in
+        another host. Without the zip the fetch build goes on."""
+        if self.top_parent.params_id.trigger_id.name != NIGHTLY_TRIGGER:
+            return ""
+        origin = request.origin_build_id
+        zip_path = f"{BUILD_DIR_CONTAINER}/logs/{self.dest}-origin.zip"
+        return (
+            f"wget -nv {WGET_ORIGIN_TIMEOUTS} --retry-on-host-error -O {zip_path} {origin._http_log_url()}{origin.dest}-origin.zip"
+            f' || {{ rm -f {zip_path}; echo "no origin zip in the build {origin.id}"; }}'
+        )
+
     def _odoo_fetch_docker_params(self, log_path):
         """docker_params of the get-db-from-odoo step, in the fetch build: ask upgrade.odoo.com once how the request
         ended, and bring back the upgraded database or the log of the failure."""
@@ -389,6 +415,7 @@ wget -nv --retry-on-host-error -O {self.dest}-upgraded.zip {url}{previous.dest}-
 for name in upgrade.log upgrade-report.html; do
   wget -nv -O "$name" "{url}$name" || {{ rm -f "$name"; echo "$name is not in the build {previous.id}"; }}
 done
+{self._odoo_fetch_origin_script(request)}
 echo "upgraded zip reused from the build {previous.id}"
 """
             return self._odoo_docker_params(script, log_path, network_enabled=True)
@@ -480,6 +507,7 @@ curl -sS {CURL_TIMEOUTS} -X POST "https://$UPGRADE_HOST/upgrade/request/transfer
   -H 'Content-Type: application/json' \\
   -d "{{\\"jsonrpc\\": \\"2.0\\", \\"method\\": \\"not_used\\", \\"id\\": \\"not_used\\", \\"params\\": {{\\"token\\": \\"$UPGRADE_TOKEN\\"}}}}"
 
+{self._odoo_fetch_origin_script(request)}
 echo "upgrade dump downloaded ok"
 """
         # The token goes by env, not inline: runbot writes the whole command to the public log.
