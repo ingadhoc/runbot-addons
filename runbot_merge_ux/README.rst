@@ -84,14 +84,19 @@ branch is created with those commits as they are. It cannot be merged that way:
 the staging tries the same squash and fails. Squash them by hand on the branch
 of the forward-port with ``git rebase -i --autosquash``, push and approve it.
 
-Outstanding forward-ports for internal users
---------------------------------------------
+Web pages for users without access to the models
+------------------------------------------------
 
-The ``/forwardport/outstanding`` page reads the batches of the pull requests
-(``runbot_merge.batch``), and only *Mergebot Administrator* can read them in
-``runbot_merge``. The module gives internal users read-only access to batches,
-so they can open the page without that group. Writing, creating and deleting
-batches stays with the administrator.
+Users with the *Mergebot Viewer* group can open the ``/forwardport/outstanding``
+page and the page of each pull request. The group gives no access to the models,
+so it can be given to a portal user. Internal users have it by default.
+
+The page of a pull request checks the *Accessible to* group of its repository.
+New repositories use *Mergebot Viewer*. On repositories created before, change it
+by hand if portal users have to see their pull requests.
+
+Internal users also have read-only access to batches (``runbot_merge.batch``),
+which the dashboard needs to show how many forward-ports are outstanding.
 
 Version Format
 --------------

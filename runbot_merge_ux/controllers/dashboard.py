@@ -6,8 +6,10 @@
 from odoo.addons.runbot_merge.controllers import dashboard
 from itertools import chain
 import collections
+from odoo.http import request, route
 from odoo.tools import file_open
 from PIL import Image, ImageDraw, ImageFont
+from werkzeug.exceptions import NotFound
 
 # Import classes from the original module
 Cell = dashboard.Cell
@@ -261,3 +263,22 @@ def render_full_table_with_bump_policy(pr, branches, repos, batches):
 
 # Apply the monkey patch
 dashboard.render_full_table = render_full_table_with_bump_policy
+
+
+class MergebotDashboard(dashboard.MergebotDashboard):
+    @route()
+    def outstanding(self, partner=0, authors=True, reviewers=True, group=0):
+        if not request.env.user.has_group("runbot_merge_ux.group_viewer"):
+            raise NotFound()
+        # the page shows the name of the partner in the URL, so sudo must not reach other contacts
+        if int(partner) and not request.env["res.partner"].sudo().search_count(
+            [("id", "=", int(partner)), ("github_login", "!=", False)]
+        ):
+            raise NotFound()
+        # sudo only to read the data: the page is rendered later, with the rights of the user
+        env = request.env
+        request.update_env(su=True)
+        try:
+            return super().outstanding(partner=partner, authors=authors, reviewers=reviewers, group=group)
+        finally:
+            request.env = env
