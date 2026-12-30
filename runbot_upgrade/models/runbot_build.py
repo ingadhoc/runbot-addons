@@ -209,6 +209,33 @@ echo "origin zip ready: {self.dest}-origin.zip"
 """
         return self._odoo_docker_params(script, log_path)
 
+    def _odoo_chain_parent(self):
+        """The build above the Fase B of this origin build: in a PR its parent, the orchestrator, so the Fase B shows in
+        the first build. In the nightly the origin build is the first one. What an origin build creates after its
+        Rebuild stays below it, where it does not count."""
+        self.ensure_one()
+        return self if self.orphan_result or not self.parent_id else self.parent_id
+
+    def _odoo_builds_beside(self):
+        """The builds of the chain of this origin build that hang from its parent."""
+        self.ensure_one()
+        return self.parent_id.children_ids.filtered(
+            lambda build: build.params_id.config_data.get("origin_build_id") == self.id
+        )
+
+    def _rebuild(self, message=None):
+        """Runbot drops only what is below a rebuilt build. A Rebuild of the origin build also drops and kills the
+        builds beside it, and a later Rebuild of one of those does not count either."""
+        new_build = super()._rebuild(message=message)
+        beside = self._odoo_builds_beside()
+        beside.orphan_result = True
+        for build in beside.filtered(lambda b: b.global_state != "done"):
+            build._ask_kill(f"Killed by the rebuild of the origin build {self.id} (new build: {new_build.id})")
+        origin_id = self.params_id.config_data.get("origin_build_id")
+        if origin_id and self.browse(origin_id).orphan_result:
+            new_build.orphan_result = True
+        return new_build
+
     def _odoo_queue_results(self, log_path):
         """return_value of the queue-odoo-upgrade step: queue the origin build and create its send build, held until
         the queue gives it the turn."""
@@ -652,8 +679,8 @@ echo "normalized zip ready: {zip_path}"
 
     def _spawn_fase_b(self):
         """spawn-fase-b step, the last of the fetch build: create the Fase B on the zip just made, with
-        dump_build_id = this build, as a child of the origin build. In a PR, with the stack of the orchestrator, the
-        parent of the origin build. In the nightly, an orphan child on the target version with the head of each
+        dump_build_id = this build. In a PR, as a child of the orchestrator, the parent of the origin build, and with
+        its stack. In the nightly, an orphan child of the origin build on the target version with the head of each
         branch: any failure there goes only to the log and to the team channel, because the fetch build must stay
         green, it is the canonical base."""
         self.ensure_one()
@@ -666,9 +693,10 @@ echo "normalized zip ready: {zip_path}"
             self._kill(result="ko")
             return
         origin = request.origin_build_id
-        # A Rebuild of the fetch build: the Fase B of the previous one no longer counts in the origin build.
-        origin.children_ids.filtered(lambda build: build.params_id.config_id == fase_b_config).orphan_result = True
         parent = origin.parent_id
+        # A Rebuild of the fetch build: the Fase B of the previous one no longer counts.
+        previous = origin.children_ids | origin._odoo_builds_beside()
+        previous.filtered(lambda build: build.params_id.config_id == fase_b_config).orphan_result = True
         if not parent:
             self._spawn_nightly_fase_b(origin, fase_b_config, zip_rel_path)
         elif not fase_b_config:
@@ -680,7 +708,7 @@ echo "normalized zip ready: {zip_path}"
         else:
             pparams = parent.params_id
             config_data = dict(pparams.config_data or {})
-            config_data["dump_build_id"] = self.id
+            config_data.update(dump_build_id=self.id, origin_build_id=origin.id)
             child = origin._add_child(
                 {
                     "config_id": fase_b_config.id,
@@ -688,6 +716,7 @@ echo "normalized zip ready: {zip_path}"
                     "dockerfile_id": pparams.dockerfile_id.id,
                     "config_data": config_data,
                     "commit_link_ids": [(6, 0, pparams.commit_link_ids.ids)],
+                    "parent_id": origin._odoo_chain_parent().id,
                     "host": False,
                     "keep_host": False,
                 },

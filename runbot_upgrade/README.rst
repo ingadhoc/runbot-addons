@@ -38,8 +38,10 @@ Características
     ``get-db-from-odoo``, la normaliza, la sube al release y crea la Fase B.
 
   Cada build deja creado al siguiente como hijo del de origen, en estado
-  ``waiting``, sin host y sin ocupar lugar; la Fase B también cuelga del de
-  origen, así la cadena entera se ve en él. Un cron cada 5 min le da el turno
+  ``waiting``, sin host y sin ocupar lugar. La Fase B se ve en el primer build: en
+  un PR cuelga del orquestador, al lado del de origen; en la nightly, del de
+  origen, que es el primero. Relanzar el de origen mata a su Fase B si sigue
+  corriendo y hace que deje de contar en el resultado. Un cron cada 5 min le da el turno
   al pedido más viejo y pasa su build de envío a ``pending``, le pregunta a
   upgrade.odoo.com cómo va el que está allá y, cuando termina, hace lo mismo
   con el de bajada. En su vuelta siguiente cierra los builds en espera de una
