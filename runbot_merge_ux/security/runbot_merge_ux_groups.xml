@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="group_viewer" model="res.groups">
+        <field name="name">Mergebot Viewer</field>
+        <field name="comment">Can open the web pages of the mergebot. Does not give access to its models.</field>
+    </record>
+    <record id="base.group_user" model="res.groups">
+        <field name="implied_ids" eval="[(4, ref('runbot_merge_ux.group_viewer'))]"/>
+    </record>
+</odoo>
