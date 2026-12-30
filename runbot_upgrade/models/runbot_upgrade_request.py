@@ -158,16 +158,16 @@ class RunbotUpgradeRequest(models.Model):
                     waiting._ask_kill(message=reason)
 
     def _is_killed(self, build):
-        """Whether someone killed ``build`` or one above it. Runbot kills only pending, testing and running
-        builds: for a held one, all it leaves is the log entry. A kill older than the origin build does not count: the
-        origin build was rebuilt later, below a killed build."""
+        """Whether someone killed ``build``, one above it or the origin build. Runbot kills only pending, testing and
+        running builds: for a held one, all it leaves is the log entry. A kill older than the origin build does not
+        count: the origin build was rebuilt later, below a killed build."""
         self.ensure_one()
         return bool(
             self.env["ir.logging"]
             .sudo()
             .search_count(
                 [
-                    ("build_id", "in", build.ancestors.ids),
+                    ("build_id", "in", (build.ancestors | self.origin_build_id).ids),
                     ("func", "=", "_ask_kill"),
                     ("create_date", ">=", self.origin_build_id.create_date),
                 ],

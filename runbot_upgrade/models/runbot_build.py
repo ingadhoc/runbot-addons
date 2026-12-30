@@ -209,6 +209,33 @@ echo "origin zip ready: {self.dest}-origin.zip"
 """
         return self._odoo_docker_params(script, log_path)
 
+    def _odoo_chain_parent(self):
+        """The build above the send, fetch and Fase B builds of this origin build: in a PR its parent, the orchestrator,
+        so the whole chain shows in the first build. In the nightly the origin build is the first one. What an origin
+        build creates after its Rebuild stays below it, where it does not count."""
+        self.ensure_one()
+        return self if self.orphan_result or not self.parent_id else self.parent_id
+
+    def _odoo_builds_beside(self):
+        """The builds of the chain of this origin build that hang from its parent."""
+        self.ensure_one()
+        return self.parent_id.children_ids.filtered(
+            lambda build: build.params_id.config_data.get("origin_build_id") == self.id
+        )
+
+    def _rebuild(self, message=None):
+        """Runbot drops only what is below a rebuilt build. A Rebuild of the origin build also drops and kills the
+        builds beside it, and a later Rebuild of one of those does not count either."""
+        new_build = super()._rebuild(message=message)
+        beside = self._odoo_builds_beside()
+        beside.orphan_result = True
+        for build in beside.filtered(lambda b: b.global_state != "done"):
+            build._ask_kill(f"Killed by the rebuild of the origin build {self.id} (new build: {new_build.id})")
+        origin_id = self.params_id.config_data.get("origin_build_id")
+        if origin_id and self.browse(origin_id).orphan_result:
+            new_build.orphan_result = True
+        return new_build
+
     def _odoo_queue_results(self, log_path):
         """return_value of the queue-odoo-upgrade step: queue the origin build and create its send build, held until
         the queue gives it the turn."""
@@ -225,7 +252,13 @@ echo "origin zip ready: {self.dest}-origin.zip"
         request.send_build_id = self._add_child(
             {
                 "config_id": self.env.ref(SEND_CONFIG).id,
-                "config_data": {**self.params_id.config_data, "dump_url": f"{self._http_log_url()}{zip_name}"},
+                "config_data": {
+                    **self.params_id.config_data,
+                    "dump_url": f"{self._http_log_url()}{zip_name}",
+                    "origin_build_id": self.id,
+                },
+                # The params come from the origin build, not from the parent.
+                "parent_id": self._odoo_chain_parent().id,
                 **HELD_BUILD,
             },
             description=f"Fase A, envío a upgrade.odoo.com de la base del build {self.id}",
@@ -306,8 +339,8 @@ echo "upgrade request $REQUEST_ID submitted ok"
 
     def _odoo_send_results(self, log_path):
         """return_value of the send-db-to-upgrade step: runbot ignores the exit code of a python step, so the result
-        of the send is read here. A sent request waits for upgrade.odoo.com with the fetch build held, a child of
-        the origin build."""
+        of the send is read here. A sent request waits for upgrade.odoo.com with the fetch build held, next to the
+        send build."""
         self.ensure_one()
         request = self._get_odoo_request("sending", "send_build_id")
         if not request:
@@ -351,8 +384,14 @@ echo "upgrade request $REQUEST_ID submitted ok"
             }
         )
         self._log(SEND_LOG, "Request %s enviado a upgrade.odoo.com" % request_id)
-        request.fetch_build_id = request.origin_build_id._add_child(
-            {"config_id": self.env.ref(FETCH_CONFIG).id, **HELD_BUILD},
+        origin = request.origin_build_id
+        request.fetch_build_id = origin._add_child(
+            {
+                "config_id": self.env.ref(FETCH_CONFIG).id,
+                "config_data": {**origin.params_id.config_data, "origin_build_id": origin.id},
+                "parent_id": origin._odoo_chain_parent().id,
+                **HELD_BUILD,
+            },
             description=f"Fase A, bajada de upgrade.odoo.com del request {request_id}",
             reference_parent=False,
         )
@@ -366,15 +405,15 @@ echo "upgrade request $REQUEST_ID submitted ok"
         )
 
     def _get_odoo_fetch_request(self):
-        """Request of the chain of this fetch build: a Rebuild of the fetch build keeps its parent, the origin build,
-        or the send build in a chain queued before the fetch build hung from the origin build."""
-        if not self.parent_id:
+        """Request of the chain of this fetch build: a Rebuild of the fetch build keeps its params, with the origin
+        build. In a chain queued before the params had it, the parent is the origin build or the send build."""
+        origin_id = self.params_id.config_data.get("origin_build_id") or self.parent_id.id
+        if not origin_id:
             return self.env["runbot.upgrade.request"]
-        parent = self.parent_id.id
         return (
             self.env["runbot.upgrade.request"]
             .sudo()
-            .search(["|", ("origin_build_id", "=", parent), ("send_build_id", "=", parent)], limit=1)
+            .search(["|", ("origin_build_id", "=", origin_id), ("send_build_id", "=", origin_id)], limit=1)
         )
 
     def _odoo_reuses_fetch(self, request):
@@ -652,8 +691,8 @@ echo "normalized zip ready: {zip_path}"
 
     def _spawn_fase_b(self):
         """spawn-fase-b step, the last of the fetch build: create the Fase B on the zip just made, with
-        dump_build_id = this build, as a child of the origin build. In a PR, with the stack of the orchestrator, the
-        parent of the origin build. In the nightly, an orphan child on the target version with the head of each
+        dump_build_id = this build. In a PR, as a child of the orchestrator, the parent of the origin build, and with
+        its stack. In the nightly, an orphan child of the origin build on the target version with the head of each
         branch: any failure there goes only to the log and to the team channel, because the fetch build must stay
         green, it is the canonical base."""
         self.ensure_one()
@@ -666,9 +705,10 @@ echo "normalized zip ready: {zip_path}"
             self._kill(result="ko")
             return
         origin = request.origin_build_id
-        # A Rebuild of the fetch build: the Fase B of the previous one no longer counts in the origin build.
-        origin.children_ids.filtered(lambda build: build.params_id.config_id == fase_b_config).orphan_result = True
         parent = origin.parent_id
+        # A Rebuild of the fetch build: the Fase B of the previous one no longer counts.
+        previous = origin.children_ids | origin._odoo_builds_beside()
+        previous.filtered(lambda build: build.params_id.config_id == fase_b_config).orphan_result = True
         if not parent:
             self._spawn_nightly_fase_b(origin, fase_b_config, zip_rel_path)
         elif not fase_b_config:
@@ -680,7 +720,7 @@ echo "normalized zip ready: {zip_path}"
         else:
             pparams = parent.params_id
             config_data = dict(pparams.config_data or {})
-            config_data["dump_build_id"] = self.id
+            config_data.update(dump_build_id=self.id, origin_build_id=origin.id)
             child = origin._add_child(
                 {
                     "config_id": fase_b_config.id,
@@ -688,6 +728,7 @@ echo "normalized zip ready: {zip_path}"
                     "dockerfile_id": pparams.dockerfile_id.id,
                     "config_data": config_data,
                     "commit_link_ids": [(6, 0, pparams.commit_link_ids.ids)],
+                    "parent_id": origin._odoo_chain_parent().id,
                     "host": False,
                     "keep_host": False,
                 },

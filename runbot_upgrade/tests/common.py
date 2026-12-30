@@ -45,11 +45,21 @@ class UpgradeQueueCase(RunbotCase):
     def _held_child(self, build):
         return build._add_child(dict(HELD_BUILD))
 
+    def _chain_child(self, origin):
+        """A held build of the chain of ``origin``, where the steps leave it."""
+        return origin._add_child(
+            {
+                "config_data": {**origin.params_id.config_data, "origin_build_id": origin.id},
+                "parent_id": origin._odoo_chain_parent().id,
+                **HELD_BUILD,
+            }
+        )
+
     def _queue(self, origin):
         """Queue the build ``origin`` with its send build."""
         request = self.Request._enqueue(origin)
         if request.state == "queued":
-            request.send_build_id = self._held_child(origin)
+            request.send_build_id = self._chain_child(origin)
         return request
 
     def _to_processing(self, request, minutes_ago=1):
@@ -61,7 +71,7 @@ class UpgradeQueueCase(RunbotCase):
                 "odoo_request_id": "4242",
                 "odoo_host": ODOO_HOST,
                 "odoo_token": ODOO_TOKEN,
-                "fetch_build_id": self._held_child(request.origin_build_id).id,
+                "fetch_build_id": self._chain_child(request.origin_build_id).id,
             }
         )
         return request.fetch_build_id

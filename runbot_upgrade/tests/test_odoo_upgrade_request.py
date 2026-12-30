@@ -185,6 +185,20 @@ class TestOdooUpgradeRequest(UpgradeQueueCase):
         self.Request._cron_process_queue()
         self.assertEqual(request.state, "cancelled")
         self.assertEqual(request.send_build_id.local_result, "skipped")
+        self.assertTrue(request.send_build_id.orphan_result)
+
+    def test_rebuild_of_the_origin_build_kills_the_running_send_build(self):
+        """Two sends at once: upgrade.odoo.com drops the first one."""
+        origin = self._root()._add_child({})
+        request = self._queue(origin)
+        send = request.send_build_id
+        request.write({"state": "sending", "send_date": fields.Datetime.now()})
+        send.write({"host": HOST, "local_state": "testing"})
+        origin.local_state = "done"
+        origin._rebuild()
+        self.assertTrue(send.to_kill)
+        self.Request._cron_process_queue()
+        self.assertEqual(request.state, "cancelled")
 
     def test_rebuild_of_the_root_cancels_its_request(self):
         origin = self._root()
