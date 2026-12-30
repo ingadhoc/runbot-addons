@@ -49,6 +49,10 @@ Características
   pedírsela de nuevo a Odoo, y la Fase B anterior deja de contar en el
   resultado.
 
+  La Fase B de la nightly usa la punta de la rama base de cada repo del trigger
+  de la versión de destino, también de uno recién sumado. Si no se puede crear, el build de
+  bajada queda en verde y el motivo va al canal del equipo.
+
   El aviso de ``notify-nightly-ko`` usa el webhook del parámetro de sistema
   ``runbot_upgrade.nightly_ko_webhook``; sin él, no avisa.
 

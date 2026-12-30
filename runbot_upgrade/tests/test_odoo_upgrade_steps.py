@@ -438,46 +438,60 @@ class TestFaseBSteps(OdooStepsCase):
         self.assertFalse(self._fase_b(origin))
         self.assertEqual(fetch.local_result, "ko")
 
-    def test_nightly_fase_b_is_an_orphan_on_the_target_version_with_the_branch_heads(self):
-        version_20 = self.Version._get("20.0")
-        trigger_b = self.Trigger.create(
+    def _nightly_fetch(self):
+        """The fetch build of a nightly from 19.0, whose target trigger needs repo_odoo, with only a master branch, and
+        repo_enterprise."""
+        self.trigger_b = self.Trigger.create(
             {
                 "name": "[20.0] Saas Upgrade",
                 "repo_ids": [(4, self.repo_odoo.id)],
+                "dependency_ids": [(4, self.repo_enterprise.id)],
                 "config_id": self.default_config.id,
                 "project_id": self.project.id,
             }
         )
-        bundle = self.Bundle.create({"name": "20.0", "project_id": self.project.id, "is_base": True})
-        # The batch has an older commit: the Fase B takes the head of the branch.
-        head = self.Commit.create(
-            {
-                "name": "dfdfdf",
-                "repo_id": self.repo_odoo.id,
-                "date": "2026-12-01",
-                "subject": "Newer",
-                "author": "someone",
-            }
-        )
-        self.branch_odoo.head = head
-        link = self.env["runbot.commit.link"].create(
-            {"commit_id": self.initial_server_commit.id, "branch_id": self.branch_odoo.id, "match_type": "head"}
-        )
-        self.Batch.create({"bundle_id": bundle.id, "state": "done", "commit_link_ids": [(6, 0, link.ids)]})
+        self.Version._get("20.0")
         origin = self._origin(params_id=self.nightly_params.copy({"version_id": self.Version._get("19.0").id}).id)
-        fetch = self._fetched(origin).fetch_build_id
+        return self._fetched(origin).fetch_build_id
+
+    def _enterprise_branch(self, name, **values):
+        head = self.Commit.create({"name": f"e{name}", "repo_id": self.repo_enterprise.id, "date": "2026-12-01"})
+        return self.Branch.create(
+            {"name": name, "remote_id": self.remote_enterprise.id, "is_pr": False, "head": head.id, **values}
+        )
+
+    def test_nightly_fase_b_is_an_orphan_on_the_target_version_with_the_branch_heads(self):
+        self._enterprise_branch("19.0")
+        self._enterprise_branch("master")
+        self._enterprise_branch("20.0-a-dev-branch")
+        branch = self._enterprise_branch("20.0")
+        fetch = self._nightly_fetch()
         fetch._spawn_fase_b()
-        fase_b = self._fase_b(origin)
+        fase_b = self._fase_b(fetch.parent_id)
         self.assertEqual(len(fase_b), 1, self._messages(fetch))
         self.assertEqual(
             (fase_b.config_id, fase_b.orphan_result, fase_b.version_id, fase_b.params_id.trigger_id),
-            (self.fase_b_config, True, version_20, trigger_b),
+            (self.fase_b_config, True, self.Version._get("20.0"), self.trigger_b),
         )
         self.assertEqual(fase_b.params_id.config_data["dump_build_id"], fetch.id)
-        self.assertEqual(fase_b.params_id.commit_link_ids.commit_id, head)
-        self.assertIn("1 commits (1 movidos a la punta de su rama)", self._messages(fetch)[-1])
+        self.assertEqual(fase_b.params_id.commit_link_ids.commit_id, self.branch_odoo.head | branch.head)
 
-    def test_nightly_without_its_trigger_only_logs(self):
+    def test_nightly_without_fase_b_stays_green_and_tells_the_team(self):
+        self.env["ir.config_parameter"].sudo().set_param(NIGHTLY_KO_WEBHOOK_PARAM, WEBHOOK)
+        branch = self._enterprise_branch("20.0", alive=False)
+        fetch = self._nightly_fetch()
+        missing = f"Nightly: no se crea Fase B en 20.0, repos sin rama: {self.repo_enterprise.name}"
+        crash = "Nightly: no se pudo crear la Fase B: ValueError('boom')"
+        calls = self._notify(fetch, method="_spawn_fase_b")
+        branch.alive = True
+        with patch.object(self.env.registry["runbot.build"], "_add_child", side_effect=ValueError("boom")):
+            calls += self._notify(fetch, method="_spawn_fase_b")
+        self.assertEqual([kwargs["json"]["error"] for _url, kwargs in calls], [missing, crash])
+        self.assertLessEqual({missing, crash}, set(self._messages(fetch)))
+        self.assertFalse(self._fase_b(fetch.parent_id))
+        self.assertEqual(fetch.local_result, "ok", "the canonical base stays green")
+
+    def test_nightly_without_its_trigger_creates_no_fase_b(self):
         origin = self._origin(params_id=self.nightly_params.id)
         fetch = self._fetched(origin).fetch_build_id
         fetch._spawn_fase_b()
@@ -531,7 +545,7 @@ class TestFaseBSteps(OdooStepsCase):
         self.assertIsNone(fase_b._restore_migration_docker_params("restore.txt"))
         self.assertEqual((fase_b.local_state, fase_b.local_result), ("done", "ko"))
 
-    def _notify(self, build, answer=200):
+    def _notify(self, build, answer=200, method="_notify_nightly_ko"):
         calls = []
 
         def post(url, **kwargs):
@@ -541,7 +555,7 @@ class TestFaseBSteps(OdooStepsCase):
             return odoo_response({}, answer)
 
         with patch("odoo.addons.runbot_upgrade.models.runbot_build.requests.post", side_effect=post):
-            build._notify_nightly_ko()
+            getattr(build, method)()
         return calls
 
     def test_notice_names_the_build_of_the_chain_that_failed(self):

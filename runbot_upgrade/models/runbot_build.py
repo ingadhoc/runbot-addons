@@ -626,7 +626,8 @@ echo "normalized zip ready: {zip_path}"
         """spawn-fase-b step, the last of the fetch build: create the Fase B on the zip just made, with
         dump_build_id = this build, as a child of the origin build. In a PR, with the stack of the orchestrator, the
         parent of the origin build. In the nightly, an orphan child on the target version with the head of each
-        branch: any failure there is only logged, because the fetch build must stay green, it is the canonical base."""
+        branch: any failure there goes only to the log and to the team channel, because the fetch build must stay
+        green, it is the canonical base."""
         self.ensure_one()
         func = "spawn-fase-b"
         fase_b_config = self.env["runbot.build.config"].search([("name", "=", FASE_B_CONFIG)], limit=1)
@@ -682,39 +683,36 @@ echo "normalized zip ready: {zip_path}"
             trigger_b = self.env["runbot.trigger"].search(
                 [("project_id", "=", params.project_id.id), ("name", "=", f"[{target_name}] Saas Upgrade")], limit=1
             )
-            bundle_dst = self.env["runbot.bundle"].search(
-                [("project_id", "=", params.project_id.id), ("name", "=", target_name), ("is_base", "=", True)], limit=1
-            )
             repos_b = trigger_b.repo_ids | trigger_b.dependency_ids
-            batch_dst = self.env["runbot.batch"]
-            if bundle_dst and repos_b:
-                candidates = self.env["runbot.batch"].search(
-                    [("bundle_id", "=", bundle_dst.id), ("state", "=", "done")], order="id desc", limit=100
-                )
-                for candidate in candidates:
-                    if not (repos_b - candidate.commit_link_ids.mapped("commit_id.repo_id")):
-                        batch_dst = candidate
-                        break
-            if not (fase_b_config and version and trigger_b and batch_dst):
-                self._log(
-                    func,
-                    "Nightly: no se crea Fase B en %s (config %s, version %s, trigger %s, batch %s)"
-                    % (target_name, fase_b_config.id, version.id, trigger_b.id, batch_dst.id),
+            if not (fase_b_config and version and repos_b):
+                self._nightly_without_fase_b(
+                    "Nightly: no se crea Fase B en %s (config %s, version %s, trigger %s)"
+                    % (target_name, fase_b_config.id, version.id, trigger_b.id)
                 )
                 return
             if not self._is_file(zip_rel_path):
-                self._log(func, f"Nightly: no existe {zip_rel_path}, no se crea Fase B")
+                self._nightly_without_fase_b(f"Nightly: no existe {zip_rel_path}, no se crea Fase B")
                 return
-            link_ids = []
-            fresh = 0
-            for link in batch_dst.commit_link_ids.filtered(lambda link: link.commit_id.repo_id in repos_b):
-                head = link.branch_id.head
-                if head and head != link.commit_id:
-                    link = self.env["runbot.commit.link"].create(
-                        {"commit_id": head.id, "branch_id": link.branch_id.id, "match_type": link.match_type}
-                    )
-                    fresh += 1
-                link_ids.append(link.id)
+            branches = self._nightly_branches(version, repos_b)
+            missing = repos_b - branches.remote_id.repo_id
+            if missing:
+                self._nightly_without_fase_b(
+                    "Nightly: no se crea Fase B en %s, repos sin rama: %s"
+                    % (target_name, ", ".join(missing.mapped("name")))
+                )
+                return
+            links = self.env["runbot.commit.link"].create(
+                [
+                    {
+                        "commit_id": branch.head.id,
+                        "branch_id": branch.id,
+                        "match_type": "base_head",
+                        "base_commit_id": branch.head.id,
+                        "merge_base_commit_id": branch.head.id,
+                    }
+                    for branch in branches
+                ]
+            )
             child = origin._add_child(
                 {
                     "config_id": fase_b_config.id,
@@ -723,7 +721,7 @@ echo "normalized zip ready: {zip_path}"
                     "dockerfile_id": version.dockerfile_id.id,
                     # Same keys as a PR's Fase B: db <dest>-upgrading, no pip install of requirements.
                     "config_data": {"db_name": "upgrading", "skip_requirements": True, "dump_build_id": self.id},
-                    "commit_link_ids": [(6, 0, link_ids)],
+                    "commit_link_ids": [(6, 0, links.ids)],
                     "host": False,
                     "keep_host": False,
                 },
@@ -732,16 +730,37 @@ echo "normalized zip ready: {zip_path}"
             )
             self._log(
                 func,
-                "Nightly: Fase B creada: build [%s](%s) en %s, %s commits (%s movidos a la punta de su rama)",
+                "Nightly: Fase B creada: build [%s](%s) en %s, %s commits, la punta de cada rama",
                 child.id,
                 child.build_url,
                 target_name,
-                len(link_ids),
-                fresh,
+                len(links),
                 log_type="markdown",
             )
         except Exception as e:
-            self._log(func, f"Nightly: no se pudo crear la Fase B: {e!r}")
+            self._nightly_without_fase_b(f"Nightly: no se pudo crear la Fase B: {e!r}")
+
+    def _nightly_branches(self, version, repos):
+        """The base branch of each of ``repos``, as runbot picks it for a batch: the one of ``version`` or, for a repo
+        of this project without versions, like odoo-upgrade, master."""
+        base = [("bundle_id.is_base", "=", True), ("alive", "=", True), ("head", "!=", False)]
+        branches = self.env["runbot.branch"].search(
+            [*base, ("remote_id.repo_id", "in", repos.ids), ("bundle_id.version_id", "=", version.id)]
+        )
+        missing = repos - branches.remote_id.repo_id
+        return branches | branches.search(
+            [
+                *base,
+                ("remote_id.repo_id", "in", missing.ids),
+                ("bundle_id.version_id.name", "=", "master"),
+                ("bundle_id.project_id", "=", self.params_id.project_id.id),
+            ]
+        )
+
+    def _nightly_without_fase_b(self, reason):
+        """The fetch build stays green, it is the canonical base: the notice tells that the night has no Fase B."""
+        self._log("spawn-fase-b", reason)
+        self._notify_nightly_ko(error=reason)
 
     def _restore_migration_docker_params(self, log_path):
         """docker_params of the restore-migration step, the first of the Fase B: restore the zip of the fetch build of
@@ -859,11 +878,12 @@ echo "normalized zip ready: {zip_path}"
             return "Fase A, bajada"
         return "Fase B" if self.parent_id else "Fase A"
 
-    def _notify_nightly_ko(self):
+    def _notify_nightly_ko(self, error=None):
         """notify-nightly-ko step: post in the team channel, by the webhook of the parameter
         NIGHTLY_KO_WEBHOOK_PARAM, when a build of the nightly upgrade ends in ko, or when upload-dump-release could
-        not upload the dump or delete the earlier ones (the build stays green). It never makes the build fail and
-        never logs the webhook URL: runbot logs are public and so is this repo."""
+        not upload the dump or delete the earlier ones (the build stays green). ``error`` is a failure that leaves the
+        build green, to post as it is. It never makes the build fail and never logs the webhook URL: runbot logs are
+        public and so is this repo."""
         self.ensure_one()
         func = "notify-nightly-ko"
         url = self.env["ir.config_parameter"].sudo().get_param(NIGHTLY_KO_WEBHOOK_PARAM) or ""
@@ -880,7 +900,7 @@ echo "normalized zip ready: {zip_path}"
             )
             if self.top_parent.params_id.trigger_id.name != NIGHTLY_TRIGGER:
                 self._log(func, "No es la nightly: no se avisa")
-            elif self.local_result != "ko" and not upload_error:
+            elif self.local_result != "ko" and not upload_error and not error:
                 self._log(func, f"Nightly en {self.local_result}: no se avisa")
             elif not url:
                 self._log(func, f"Falta el parámetro {NIGHTLY_KO_WEBHOOK_PARAM}: no se avisa")
@@ -893,7 +913,7 @@ echo "normalized zip ready: {zip_path}"
                     "version": self.params_id.version_id.name,
                     "phase": self._nightly_phase(),
                     "build_url": f"{self.get_base_url()}/runbot/build/{self.id}",
-                    "error": (first_error.message or "")[:300],
+                    "error": (error or first_error.message or "")[:300],
                 }
                 response = requests.post(url, json=payload, timeout=API_TIMEOUT)
                 self._log(func, f"Aviso al canal del equipo: HTTP {response.status_code}")
