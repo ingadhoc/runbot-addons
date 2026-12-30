@@ -334,11 +334,14 @@ class TestOdooUpgradeSteps(OdooStepsCase):
         self.assertIn(f"No se pudo reusar la base del build {previous.id}", self._errors(rebuild))
 
     def test_fetch_build_of_a_chain_queued_before_finds_its_request(self):
-        """Before, the fetch build hung from the send build."""
-        request = self._queued()
-        fetch = self._held_child(request.send_build_id)
-        request.write({"state": "processing", "fetch_build_id": fetch.id})
-        self.assertEqual(fetch._get_odoo_fetch_request(), request)
+        """Before, the fetch build hung from the send build, and later from the origin build."""
+        for parent in ("send_build_id", "origin_build_id"):
+            with self.subTest(parent=parent):
+                request = self._queued()
+                fetch = self._held_child(request[parent])
+                request.write({"state": "processing", "fetch_build_id": fetch.id})
+                self.assertEqual(fetch._get_odoo_fetch_request(), request)
+                request.state = "done"
 
     def test_failed_request_is_not_reused(self):
         request = self._sent()
@@ -437,14 +440,14 @@ class TestFaseBSteps(OdooStepsCase):
         self.env["runbot.database"].create({"name": f"{origin.dest}-all", "build_id": origin.id})
         return origin
 
-    def test_pr_fase_b_hangs_from_the_orchestrator(self):
+    def test_pr_chain_hangs_from_the_orchestrator(self):
         orchestrator = self._orchestrator()
         origin = self._pr_origin(orchestrator)
         request = self._run_queue_step(origin)
         origin.local_state = "done"
         orchestrator._update_globals()
         send = request.send_build_id
-        self.assertEqual(orchestrator.children_ids, origin)
+        self.assertEqual(orchestrator.children_ids, origin | send)
         self.assertEqual(orchestrator.global_state, "waiting", "the chain has not ended")
         request = self._fetched(origin, request)
         send.local_state = "done"
@@ -452,9 +455,11 @@ class TestFaseBSteps(OdooStepsCase):
         fetch._spawn_fase_b()
         fase_b = self._fase_b(orchestrator)
         self.assertEqual(len(fase_b), 1)
-        self.assertEqual(orchestrator.children_ids, origin | fase_b)
-        self.assertEqual(origin.children_ids, send | fetch)
-        # The Fase B runs with the stack of the orchestrator.
+        self.assertEqual(orchestrator.children_ids, origin | send | fetch | fase_b)
+        self.assertFalse(origin.children_ids)
+        # The send and fetch builds run on the source version, the Fase B with the stack of the orchestrator.
+        self.assertEqual((send | fetch).params_id.version_id, origin.params_id.version_id)
+        self.assertEqual(fetch.params_id.config_data.dict, {"origin": 1, "origin_build_id": origin.id})
         self.assertEqual(
             (fase_b.orphan_result, fase_b.host, fase_b.version_id),
             (False, False, orchestrator.params_id.version_id),
@@ -465,7 +470,6 @@ class TestFaseBSteps(OdooStepsCase):
         )
         self.assertTrue(any(m.startswith("Fase B creada") for m in self._messages(fetch)))
         fetch.local_state = "done"
-        origin._update_globals()
         orchestrator._update_globals()
         self.assertEqual(orchestrator.global_state, "waiting", "the check waits for the Fase B")
         fase_b.write({"local_state": "done", "local_result": "ko"})
@@ -499,9 +503,9 @@ class TestFaseBSteps(OdooStepsCase):
         request = self._fetched(old)
         old_fetch = request.fetch_build_id
         old_fetch._spawn_fase_b()
-        chain = self._fase_b(orchestrator)
-        (old | chain | request.send_build_id | old_fetch).write({"local_state": "done"})
-        chain.local_result = "ko"
+        chain = request.send_build_id | old_fetch | self._fase_b(orchestrator)
+        (old | chain).write({"local_state": "done"})
+        self._fase_b(orchestrator).local_result = "ko"
         orchestrator._update_globals()
         self.assertEqual(orchestrator.global_result, "ko")
         new = old._rebuild()

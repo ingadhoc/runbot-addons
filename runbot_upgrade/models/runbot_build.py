@@ -210,9 +210,9 @@ echo "origin zip ready: {self.dest}-origin.zip"
         return self._odoo_docker_params(script, log_path)
 
     def _odoo_chain_parent(self):
-        """The build above the Fase B of this origin build: in a PR its parent, the orchestrator, so the Fase B shows in
-        the first build. In the nightly the origin build is the first one. What an origin build creates after its
-        Rebuild stays below it, where it does not count."""
+        """The build above the send, fetch and Fase B builds of this origin build: in a PR its parent, the orchestrator,
+        so the whole chain shows in the first build. In the nightly the origin build is the first one. What an origin
+        build creates after its Rebuild stays below it, where it does not count."""
         self.ensure_one()
         return self if self.orphan_result or not self.parent_id else self.parent_id
 
@@ -252,7 +252,13 @@ echo "origin zip ready: {self.dest}-origin.zip"
         request.send_build_id = self._add_child(
             {
                 "config_id": self.env.ref(SEND_CONFIG).id,
-                "config_data": {**self.params_id.config_data, "dump_url": f"{self._http_log_url()}{zip_name}"},
+                "config_data": {
+                    **self.params_id.config_data,
+                    "dump_url": f"{self._http_log_url()}{zip_name}",
+                    "origin_build_id": self.id,
+                },
+                # The params come from the origin build, not from the parent.
+                "parent_id": self._odoo_chain_parent().id,
                 **HELD_BUILD,
             },
             description=f"Fase A, envío a upgrade.odoo.com de la base del build {self.id}",
@@ -333,8 +339,8 @@ echo "upgrade request $REQUEST_ID submitted ok"
 
     def _odoo_send_results(self, log_path):
         """return_value of the send-db-to-upgrade step: runbot ignores the exit code of a python step, so the result
-        of the send is read here. A sent request waits for upgrade.odoo.com with the fetch build held, a child of
-        the origin build."""
+        of the send is read here. A sent request waits for upgrade.odoo.com with the fetch build held, next to the
+        send build."""
         self.ensure_one()
         request = self._get_odoo_request("sending", "send_build_id")
         if not request:
@@ -378,8 +384,14 @@ echo "upgrade request $REQUEST_ID submitted ok"
             }
         )
         self._log(SEND_LOG, "Request %s enviado a upgrade.odoo.com" % request_id)
-        request.fetch_build_id = request.origin_build_id._add_child(
-            {"config_id": self.env.ref(FETCH_CONFIG).id, **HELD_BUILD},
+        origin = request.origin_build_id
+        request.fetch_build_id = origin._add_child(
+            {
+                "config_id": self.env.ref(FETCH_CONFIG).id,
+                "config_data": {**origin.params_id.config_data, "origin_build_id": origin.id},
+                "parent_id": origin._odoo_chain_parent().id,
+                **HELD_BUILD,
+            },
             description=f"Fase A, bajada de upgrade.odoo.com del request {request_id}",
             reference_parent=False,
         )
@@ -393,15 +405,15 @@ echo "upgrade request $REQUEST_ID submitted ok"
         )
 
     def _get_odoo_fetch_request(self):
-        """Request of the chain of this fetch build: a Rebuild of the fetch build keeps its parent, the origin build,
-        or the send build in a chain queued before the fetch build hung from the origin build."""
-        if not self.parent_id:
+        """Request of the chain of this fetch build: a Rebuild of the fetch build keeps its params, with the origin
+        build. In a chain queued before the params had it, the parent is the origin build or the send build."""
+        origin_id = self.params_id.config_data.get("origin_build_id") or self.parent_id.id
+        if not origin_id:
             return self.env["runbot.upgrade.request"]
-        parent = self.parent_id.id
         return (
             self.env["runbot.upgrade.request"]
             .sudo()
-            .search(["|", ("origin_build_id", "=", parent), ("send_build_id", "=", parent)], limit=1)
+            .search(["|", ("origin_build_id", "=", origin_id), ("send_build_id", "=", origin_id)], limit=1)
         )
 
     def _odoo_reuses_fetch(self, request):

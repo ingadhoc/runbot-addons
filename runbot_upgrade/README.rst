@@ -9,7 +9,7 @@ La prueba de una actualización tiene dos fases:
 
 - **Fase A**: prepara una base en la versión de origen, la manda a
   upgrade.odoo.com y trae la base migrada. Son tres builds: el de origen
-  (*origin*) y, colgados de él, el de envío (*send*) y el de bajada (*fetch*).
+  (*origin*), el de envío (*send*) y el de bajada (*fetch*).
 - **Fase B**: restaura esa base migrada en la versión de destino y la actualiza
   con los módulos y los scripts de esa versión.
 
@@ -37,11 +37,11 @@ Características
   - el build de bajada (config ``Upgrade db: fetch from Odoo``) la trae en
     ``get-db-from-odoo``, la normaliza, la sube al release y crea la Fase B.
 
-  Cada build deja creado al siguiente como hijo del de origen, en estado
-  ``waiting``, sin host y sin ocupar lugar. La Fase B se ve en el primer build: en
-  un PR cuelga del orquestador, al lado del de origen; en la nightly, del de
-  origen, que es el primero. Relanzar el de origen mata a su Fase B si sigue
-  corriendo y hace que deje de contar en el resultado. Un cron cada 5 min le da el turno
+  Cada build deja creado al siguiente en estado ``waiting``, sin host y sin ocupar
+  lugar. La cadena entera se ve en el primer build: en un PR, el envío, la bajada y
+  la Fase B cuelgan del orquestador, al lado del de origen; en la nightly, del de
+  origen, que es el primero. Relanzar el de origen mata a los que siguen corriendo
+  y hace que dejen de contar en el resultado. Un cron cada 5 min le da el turno
   al pedido más viejo y pasa su build de envío a ``pending``, le pregunta a
   upgrade.odoo.com cómo va el que está allá y, cuando termina, hace lo mismo
   con el de bajada. En su vuelta siguiente cierra los builds en espera de una
